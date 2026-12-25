@@ -48,6 +48,13 @@ Right-click the tray icon:
 
 Next to the program there is a file called `hdr-snip.log` with the time of each capture and any errors, written in Spanish. It contains no images. The version is shown in the first line of the tray menu.
 
+## Privacy
+
+- **No internet:** the program contains no network code. It does not check for updates or send any data.
+- **Keyboard:** to receive Print Screen before Windows does, the program uses a keyboard hook, so Windows passes it every key you press while it is open. It only checks whether the key is the capture key; it does not store or send any of them. The same applies if you choose Page Up, Page Down, End, Home, Insert, Delete, F12, a combination with Win, or a key another program is using. With other keys, such as F9, the hook is only active while a capture is open or you are changing the key. **Pause hotkey** also turns it off.
+- **Clipboard:** copying, and also saving, puts the image on the clipboard. If clipboard history (Win + V) or syncing across devices is on in Windows, the image may be kept there or sent to your other devices. You can turn both off in **Settings > System > Clipboard**.
+- **Files:** besides your screenshots, it only writes `hdr-snip.ini` (settings), `hdr-snip.log` and its shortcuts. The log does not contain keys, window titles or images.
+
 ## Limitations
 
 - In HDR games and videos, anything brighter than normal white appears white.

@@ -8,6 +8,7 @@ mod hotkey;
 mod overlay;
 mod picker;
 mod settings;
+mod sysdll;
 mod ui_draw;
 
 use std::path::PathBuf;
@@ -462,6 +463,7 @@ unsafe extern "system" fn main_wnd_proc(
 }
 
 fn main() {
+    sysdll::only_system_dlls();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         // COM queda iniciado toda la vida del proceso. Si se apagara tras cada captura, Windows

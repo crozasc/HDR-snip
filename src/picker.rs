@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 
 use windows::core::{HSTRING, PCWSTR};
 use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+use windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
     InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_WORDBREAK, PAINTSTRUCT,
@@ -19,7 +19,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
 };
 
-use crate::hotkey;
+use crate::{hotkey, sysdll};
 use crate::settings::{self, tr, Hotkey};
 
 const WM_KEY_PICKED: u32 = WM_APP + 20;
@@ -88,13 +88,7 @@ pub fn open(hinst: HINSTANCE) {
             PICK_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
             hotkey::need_hook(hotkey::FOR_PICKER, true);
             // Barra de título oscura, como el resto de la ventana.
-            let dark = BOOL(1);
-            let _ = DwmSetWindowAttribute(
-                hwnd,
-                DWMWA_USE_IMMERSIVE_DARK_MODE,
-                &dark as *const _ as *const _,
-                std::mem::size_of::<BOOL>() as u32,
-            );
+            let _ = sysdll::dwm_set(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &BOOL(1));
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }

@@ -1445,6 +1445,11 @@ fn paint_overlay(hwnd: HWND, st: &mut OverlayState) {
     }
 }
 
+/// Borde inicial y final de un tramo que incluye los dos píxeles, estén en el orden que estén.
+fn span(a: i32, b: i32) -> (i32, i32) {
+    (a.min(b), a.max(b) + 1)
+}
+
 fn mouse_xy(lp: LPARAM) -> (i32, i32) {
     let x = (lp.0 & 0xFFFF) as i16 as i32;
     let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -1515,8 +1520,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let (x, y) = mouse_xy(lparam);
                 let sw = st.screen.width as i32;
                 let sh = st.screen.height as i32;
-                let cx = x.clamp(0, sw);
-                let cy = y.clamp(0, sh);
+                // Píxel señalado: el último es `sw - 1`, aunque el ratón salga de la ventana.
+                let cx = x.clamp(0, sw - 1);
+                let cy = y.clamp(0, sh - 1);
                 st.cursor = POINT { x: cx, y: cy };
                 if st.drag_mode != DragMode::None || !st.has_selection {
                     let mon = st.screen.monitor_at(x, y);
@@ -1552,18 +1558,31 @@ unsafe extern "system" fn overlay_wnd_proc(
                     }
                     mode => {
                         use DragMode::*;
-                        if matches!(mode, ResizeNW | ResizeW | ResizeSW) {
-                            st.sel.left = cx;
-                        }
-                        if matches!(mode, Creating | ResizeNE | ResizeE | ResizeSE) {
-                            st.sel.right = cx;
-                        }
-                        if matches!(mode, ResizeNW | ResizeN | ResizeNE) {
-                            st.sel.top = cy;
-                        }
-                        if matches!(mode, Creating | ResizeSW | ResizeS | ResizeSE) {
-                            st.sel.bottom = cy;
-                        }
+                        let (a, o) = (st.anchor, st.orig_sel);
+                        // Un temblor de menos de 4 píxeles sigue siendo un clic, no un recorte.
+                        let moved = (cx - a.x).abs() >= 4 && (cy - a.y).abs() >= 4;
+                        let (x_span, y_span) = match mode {
+                            Creating if !moved => ((a.x, a.x), (a.y, a.y)),
+                            Creating => (span(a.x, cx), span(a.y, cy)),
+                            _ => (
+                                match mode {
+                                    ResizeNW | ResizeW | ResizeSW => span(o.right - 1, cx),
+                                    ResizeNE | ResizeE | ResizeSE => span(o.left, cx),
+                                    _ => (o.left, o.right),
+                                },
+                                match mode {
+                                    ResizeNW | ResizeN | ResizeNE => span(o.bottom - 1, cy),
+                                    ResizeSW | ResizeS | ResizeSE => span(o.top, cy),
+                                    _ => (o.top, o.bottom),
+                                },
+                            ),
+                        };
+                        st.sel = RECT {
+                            left: x_span.0,
+                            top: y_span.0,
+                            right: x_span.1,
+                            bottom: y_span.1,
+                        };
                         redraw(hwnd);
                     }
                 }
@@ -1836,7 +1855,36 @@ mod tests {
         ui.click(1100, 50);
         assert_eq!(st().normalized_sel(), back);
         ui.drag((1100, 50), (1150, 90));
-        assert_eq!(st().normalized_sel(), rect(1100, 50, 1150, 90));
+        assert_eq!(st().normalized_sel(), rect(1100, 50, 1151, 91));
+        ui.key(VK_ESCAPE.0);
+    }
+
+    #[test]
+    fn dragging_includes_both_end_pixels() {
+        let _one = ONE_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let ui = Ui::open(fake_screen(1200, 800, false));
+        let sel = || get_state(ui.hwnd).unwrap().normalized_sel();
+        let full = rect(0, 0, 1200, 800);
+
+        // El ratón no pasa del último píxel, pero la captura de ratón puede dar valores de fuera.
+        for (a, b) in [((0, 0), (1199, 799)), ((1199, 799), (0, 0)), ((0, 0), (1500, 900))] {
+            ui.drag(a, b);
+            assert_eq!(sel(), full, "{a:?} a {b:?}");
+            ui.drag((600, 400), (600, 400));
+        }
+
+        // Los tiradores llegan al borde y, al cruzar al otro lado, el píxel fijo no se mueve.
+        ui.drag((0, 0), (1199, 799));
+        ui.drag((1199, 799), (499, 399));
+        assert_eq!(sel(), rect(0, 0, 500, 400));
+        ui.drag((0, 0), (300, 200));
+        assert_eq!(sel(), rect(300, 200, 500, 400));
+        ui.drag((300, 300), (799, 300));
+        assert_eq!(sel(), rect(499, 200, 800, 400));
+
+        // Un clic con temblor no reemplaza lo seleccionado.
+        ui.drag((100, 600), (103, 603));
+        assert_eq!(sel(), rect(499, 200, 800, 400));
         ui.key(VK_ESCAPE.0);
     }
 
@@ -1861,7 +1909,7 @@ mod tests {
         ui.send(WM_MOUSEMOVE, 600, 500);
         ui.send(WM_LBUTTONUP, 600, 500);
         assert!(ui.selected());
-        assert_eq!(st().normalized_sel(), rect(300, 300, 600, 500));
+        assert_eq!(st().normalized_sel(), rect(300, 300, 601, 501));
 
         // Un clic que cae en la X recién aparecida no cancela.
         let (x, y) = cancel();
@@ -1933,7 +1981,7 @@ mod tests {
         };
 
         ui.drag((1000, 100), (1500, 400));
-        assert_eq!(st().normalized_sel(), rect(1000, 100, 1500, 400), "cruza de uno a otro");
+        assert_eq!(st().normalized_sel(), rect(1000, 100, 1501, 401), "cruza de uno a otro");
         assert_eq!((st().mon, st().scale), (1, 1.5));
         assert!(ui.selected() && inside(st().bar_rect, st().mon_rect()));
 
@@ -2027,7 +2075,7 @@ mod tests {
 
         // Un arrastre que empieza encima recorta en vez de pulsar.
         ui.drag((x, y), (x + 200, y + 200));
-        assert_eq!(get_state(ui.hwnd).unwrap().normalized_sel(), rect(x, y, x + 200, y + 200));
+        assert_eq!(get_state(ui.hwnd).unwrap().normalized_sel(), rect(x, y, x + 201, y + 201));
         ui.key(VK_ESCAPE.0);
 
         // Doble clic en "Pantalla completa": selecciona, pero no copia ni cierra.

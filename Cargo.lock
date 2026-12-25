@@ -53,6 +53,7 @@ dependencies = [
 name = "hdr-snip"
 version = "0.4.3"
 dependencies = [
+ "flate2",
  "png",
  "windows",
 ]

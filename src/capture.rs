@@ -17,23 +17,17 @@ use windows::Win32::Devices::Display::{
 use windows::Win32::Foundation::{
     BOOL, ERROR_TIMEOUT, E_FAIL, E_POINTER, HWND, LPARAM, POINT, RECT,
 };
-use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_MAPPED_SUBRESOURCE, D3D11_MAP_READ, D3D11_SDK_VERSION,
-    D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
+    ID3D11DeviceContext, ID3D11Texture2D, D3D11_CPU_ACCESS_READ, D3D11_MAPPED_SUBRESOURCE,
+    D3D11_MAP_READ, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
-use windows::Win32::Graphics::Dwm::{
-    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
-};
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFOEXW,
     MONITOR_DEFAULTTOPRIMARY,
 };
-use windows::Win32::System::WinRT::Direct3D11::{
-    CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
-};
+use windows::Win32::System::WinRT::Direct3D11::IDirect3DDxgiInterfaceAccess;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -44,7 +38,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::diag::log;
 use crate::dib::Dib;
-use crate::from_wide;
+use crate::{from_wide, sysdll};
 
 /// Medio flotante de 16 bits a `f32`. Lo que no es un número pasa a 0.
 fn half_to_f32(bits: u16) -> f32 {
@@ -213,7 +207,7 @@ fn window_rect(hwnd: HWND) -> Option<RECT> {
         }
         // Windows oculta así las apps en segundo plano y las de otros escritorios virtuales.
         let mut cloaked = 0u32;
-        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
+        let _ = sysdll::dwm_get(hwnd, DWMWA_CLOAKED, &mut cloaked);
         if cloaked != 0 {
             return None;
         }
@@ -224,14 +218,7 @@ fn window_rect(hwnd: HWND) -> Option<RECT> {
         }
         // Sin la sombra ni el borde invisible que sí incluye `GetWindowRect`.
         let mut r = RECT::default();
-        let size = std::mem::size_of::<RECT>() as u32;
-        DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut r as *mut _ as *mut _,
-            size,
-        )
-        .ok()?;
+        sysdll::dwm_get(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r).ok()?;
         Some(r)
     }
 }
@@ -471,24 +458,9 @@ fn bounding_rect(rects: impl IntoIterator<Item = RECT>) -> Option<RECT> {
 }
 
 fn create_device() -> Result<(IDirect3DDevice, ID3D11DeviceContext)> {
-    let mut device: Option<ID3D11Device> = None;
-    let mut ctx: Option<ID3D11DeviceContext> = None;
-    unsafe {
-        D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
-            None,
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-            None,
-            D3D11_SDK_VERSION,
-            Some(&mut device),
-            None,
-            Some(&mut ctx),
-        )?;
-        let dxgi: IDXGIDevice = device.ok_or(E_POINTER)?.cast()?;
-        let winrt = CreateDirect3D11DeviceFromDXGIDevice(&dxgi)?.cast()?;
-        Ok((winrt, ctx.ok_or(E_POINTER)?))
-    }
+    let (device, ctx) = sysdll::create_d3d_device()?;
+    let dxgi: IDXGIDevice = device.cast()?;
+    Ok((sysdll::winrt_device(&dxgi)?.cast()?, ctx))
 }
 
 /// Captura todos los monitores a la vez. Si uno falla queda en negro; si fallan todos, da error.
