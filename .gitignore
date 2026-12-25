@@ -1,0 +1,6 @@
+/target/
+*.exe
+*.zip
+*.log
+*.ini
+*.png
