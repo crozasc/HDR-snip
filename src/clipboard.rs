@@ -112,7 +112,7 @@ pub fn write_bgra_png(
     compression: png::Compression,
 ) -> Result<(), String> {
     let (x0, y0, cw, ch) = crop;
-    let mut encoder = png::Encoder::new(out, cw, ch);
+    let mut encoder = png::Encoder::new(&mut *out, cw, ch);
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(compression);
@@ -134,20 +134,33 @@ pub fn write_bgra_png(
         stream.write_all(&row_rgb).map_err(|e| e.to_string())?;
     }
     stream.finish().map_err(|e| e.to_string())?;
-    Ok(())
+    // Al soltarlos, `Writer` y `BufWriter` callan los errores (disco lleno): se cierran a mano.
+    writer.finish().map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())
 }
 
-pub fn save_crop_png(screen: &CapturedScreen, rect: RECT, path: &PathBuf) -> Result<(), String> {
+/// Escribe en un archivo temporal y lo renombra: nunca deja un PNG a medias con el nombre final.
+pub fn save_crop_png(screen: &CapturedScreen, rect: RECT, path: &Path) -> Result<(), String> {
     let crop = screen.clamp_crop(rect);
-    let file = File::create(path).map_err(|e| e.to_string())?;
-    let mut buf = BufWriter::new(file);
-    write_bgra_png(
-        screen.bgra.pixels(),
-        screen.width,
-        crop,
-        &mut buf,
-        png::Compression::Default,
-    )
+    let mut name = path.file_name().ok_or("nombre de archivo")?.to_os_string();
+    name.push(".tmp");
+    let tmp = path.with_file_name(name);
+    let written = File::create(&tmp)
+        .map_err(|e| e.to_string())
+        .and_then(|file| {
+            write_bgra_png(
+                screen.bgra.pixels(),
+                screen.width,
+                crop,
+                &mut BufWriter::new(file),
+                png::Compression::Default,
+            )
+        })
+        .and_then(|()| std::fs::rename(&tmp, path).map_err(|e| e.to_string()));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    written
 }
 
 pub fn copy_crop_to_clipboard(screen: &CapturedScreen, rect: RECT) -> Result<(), String> {
@@ -304,6 +317,24 @@ mod tests {
         assert_eq!(b, base.join("2026-01-05").join("Captura_2026-01-05_09-07-03_2.png"));
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
+
+    #[test]
+    fn full_disk_is_reported() {
+        struct FullDisk;
+        impl Write for FullDisk {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("disco lleno"))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let px = vec![200u8; 200 * 100 * 4];
+        let mut out = BufWriter::new(FullDisk);
+        let res = write_bgra_png(&px, 200, (0, 0, 200, 100), &mut out, png::Compression::Default);
+        assert!(res.is_err());
+    }
+
     use crate::capture::{CapturedScreen, DisplayHdrInfo};
     use crate::dib::Dib;
 

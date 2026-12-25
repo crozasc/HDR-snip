@@ -9,14 +9,15 @@ use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyNameTextW, MapVirtualKeyW, MAPVK_VK_TO_VSC,
+    GetKeyNameTextW, GetKeyboardLayoutList, MapVirtualKeyExW, MapVirtualKeyW, ToUnicodeEx, HKL,
+    MAPVK_VK_TO_VSC,
 };
 use windows::Win32::UI::Shell::{
     FOLDERID_Pictures, FOLDERID_Programs, FOLDERID_RoamingAppData, FOLDERID_Startup, FileOpenDialog, IFileOpenDialog,
-    IShellLinkW, SHGetKnownFolderPath, ShellLink, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
+    IShellLinkW, SHGetKnownFolderPath, ShellLink, SLGP_RAWPATH, FOS_FORCEFILESYSTEM, FOS_PICKFOLDERS,
     KF_FLAG_DEFAULT, SIGDN_FILESYSPATH,
 };
 
@@ -67,7 +68,7 @@ impl Hotkey {
     }
 
     /// Teclas de navegación: comparten código con el teclado numérico sin Bloq Num.
-    fn is_nav(self) -> bool {
+    pub fn is_nav(self) -> bool {
         matches!(self.vk, 0x21..=0x28 | 0x2D | 0x2E)
     }
 
@@ -82,6 +83,30 @@ impl Hotkey {
         let standalone = matches!(self.vk, 0x13 | 0x2C | 0x2D | 0x91 | 0x70..=0x87)
             || matches!(self.vk, 0x21..=0x24);
         standalone || self.mods & (MOD_CTRL | MOD_ALT | MOD_WIN) != 0
+    }
+
+    /// Ctrl + Alt equivale a AltGr: `true` si la combinación escribe un carácter (como la @).
+    pub fn types_with_altgr(self) -> bool {
+        if self.mods & (MOD_CTRL | MOD_ALT | MOD_WIN) != MOD_CTRL | MOD_ALT {
+            return false;
+        }
+        let mut keys = [0u8; 256];
+        keys[0x11] = 0x80;
+        keys[0x12] = 0x80;
+        if self.mods & MOD_SHIFT != 0 {
+            keys[0x10] = 0x80;
+        }
+        let mut layouts = [HKL::default(); 16];
+        unsafe {
+            let n = GetKeyboardLayoutList(Some(&mut layouts)).clamp(0, 16) as usize;
+            layouts[..n].iter().any(|&layout| {
+                let mut out = [0u16; 8];
+                let scan = MapVirtualKeyExW(self.vk as u32, MAPVK_VK_TO_VSC, layout);
+                // 4: no cambia el estado del teclado. Negativo: es una tecla muerta.
+                let n = ToUnicodeEx(self.vk as u32, scan, &keys, &mut out, 4, layout);
+                n < 0 || (n > 0 && out[0] >= 0x20)
+            })
+        }
     }
 
     pub fn name(self) -> String {
@@ -370,6 +395,32 @@ fn create_shortcut(link: &Path, target: &Path) -> windows::core::Result<()> {
     }
 }
 
+fn shortcut_target(link: &Path) -> windows::core::Result<PathBuf> {
+    let _com = ComSta::enter();
+    unsafe {
+        let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        let file: IPersistFile = sl.cast()?;
+        file.Load(&HSTRING::from(link.as_os_str()), STGM_READ)?;
+        let mut buf = [0u16; 1024];
+        sl.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        Ok(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+    }
+}
+
+/// Si se movió el programa, sus accesos directos apuntan a un archivo que ya no existe.
+pub fn repair_shortcuts() {
+    for which in [Shortcut::Autostart, Shortcut::StartMenu] {
+        let lost = which.link().filter(|l| l.exists()).is_some_and(|l| {
+            shortcut_target(&l).is_ok_and(|t| !t.as_os_str().is_empty() && !t.exists())
+        });
+        if lost {
+            let result = which.set(true);
+            crate::diag::log(&format!("acceso directo reparado: {}", result.is_ok()));
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,11 +461,18 @@ mod tests {
     }
 
     #[test]
+    fn altgr_check_only_concerns_ctrl_alt() {
+        assert!(!hk(0x32, MOD_CTRL, false).types_with_altgr());
+        assert!(!hk(0x74, MOD_CTRL | MOD_ALT, false).types_with_altgr(), "Ctrl+Alt+F5");
+        println!("Ctrl+Alt+2 escribe: {}", hk(0x32, MOD_CTRL | MOD_ALT, false).types_with_altgr());
+    }
+
+    #[test]
     fn shortcut_is_written() {
         let link = std::env::temp_dir().join(format!("hdr-snip-{}.lnk", std::process::id()));
         let exe = std::env::current_exe().unwrap();
         create_shortcut(&link, &exe).expect("shortcut");
-        assert!(std::fs::metadata(&link).unwrap().len() > 100);
+        assert_eq!(shortcut_target(&link).unwrap(), exe);
         std::fs::remove_file(&link).unwrap();
     }
 }

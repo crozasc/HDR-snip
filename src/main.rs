@@ -4,16 +4,17 @@ mod capture;
 mod clipboard;
 mod diag;
 mod dib;
+mod hotkey;
 mod overlay;
 mod picker;
 mod settings;
 mod ui_draw;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use settings::{tr, Hotkey, Shortcut};
+use settings::{tr, Shortcut};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
@@ -25,28 +26,23 @@ use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
-};
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
     NIIF_NOSOUND, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
     NOTIFYICONDATAW, NOTIFY_ICON_INFOTIP_FLAGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW,
-    FindWindowW, GetSystemMetrics, RegisterWindowMessageW, SW_SHOWNORMAL, LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXSMICON, SM_CYSMICON,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowsHookExW,
-    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK, HICON, ICONINFO, KBDLLHOOKSTRUCT,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
+    DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SM_CXSMICON, SM_CYSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
-const WM_TRIGGER_SNIP: u32 = WM_APP + 2;
+pub const WM_TRIGGER_SNIP: u32 = WM_APP + 2;
 const WM_ALREADY_OPEN: u32 = WM_APP + 3;
 
 // La version de pruebas (debug) puede convivir con la instalada.
@@ -72,117 +68,10 @@ const CMD_START_MENU: usize = 1008;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
-static PAUSED: AtomicBool = AtomicBool::new(false);
-static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
-static SWALLOWED_VK: AtomicU16 = AtomicU16::new(0);
 static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// Archivo que se muestra al pulsar el ultimo aviso.
 static LAST_SAVED: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-fn is_key_down(vk: VIRTUAL_KEY) -> bool {
-    unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
-}
-
-/// Evita que se abra el menú Inicio (Win) o el de la ventana (Alt) al soltar la combinación.
-fn mask_menu_keys() {
-    let key = |flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0xE8),
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    };
-    let inputs = [key(Default::default()), key(KEYEVENTF_KEYUP)];
-    unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
-}
-
-fn is_modifier(vk: u16) -> bool {
-    matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0xE8)
-}
-
-fn pressed_hotkey(kb: &KBDLLHOOKSTRUCT) -> Hotkey {
-    let mut mods = 0;
-    if is_key_down(VK_CONTROL) {
-        mods |= settings::MOD_CTRL;
-    }
-    if is_key_down(VK_MENU) {
-        mods |= settings::MOD_ALT;
-    }
-    if is_key_down(VK_SHIFT) {
-        mods |= settings::MOD_SHIFT;
-    }
-    if is_key_down(VK_LWIN) || is_key_down(VK_RWIN) {
-        mods |= settings::MOD_WIN;
-    }
-    Hotkey {
-        vk: kb.vkCode as u16,
-        mods,
-        ext: kb.flags.0 & 0x01 != 0,
-    }
-}
-
-unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
-        let msg = wparam.0 as u32;
-        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        let vk = VIRTUAL_KEY(kb.vkCode as u16);
-
-        if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && vk.0 != 0 {
-            if SWALLOWED_VK
-                .compare_exchange(vk.0, 0, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-            {
-                return LRESULT(1);
-            }
-        }
-
-        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-            && !is_modifier(vk.0)
-            && picker::offer_key(pressed_hotkey(kb))
-        {
-            SWALLOWED_VK.store(vk.0, Ordering::SeqCst);
-            mask_menu_keys();
-            return LRESULT(1);
-        }
-
-        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && overlay::offer_key(pressed_hotkey(kb)) {
-            SWALLOWED_VK.store(vk.0, Ordering::SeqCst);
-            return LRESULT(1);
-        }
-
-        if !PAUSED.load(Ordering::Relaxed)
-            && !OVERLAY_OPEN.load(Ordering::Relaxed)
-            && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-        {
-            let pressed = pressed_hotkey(kb);
-
-            if settings::hotkey().matches(pressed) {
-                SWALLOWED_VK.store(vk.0, Ordering::SeqCst);
-                if pressed.mods & (settings::MOD_WIN | settings::MOD_ALT) != 0 {
-                    mask_menu_keys();
-                }
-                let raw_hwnd = MAIN_HWND.load(Ordering::Relaxed);
-                if raw_hwnd != 0 {
-                    let _ = PostMessageW(
-                        HWND(raw_hwnd as *mut _),
-                        WM_TRIGGER_SNIP,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-                return LRESULT(1);
-            }
-        }
-    }
-    let hook = HHOOK(HOOK_HANDLE.load(Ordering::Relaxed) as *mut _);
-    CallNextHookEx(hook, code, wparam, lparam)
-}
 
 fn create_tray_icon() -> HICON {
     let w = 16usize;
@@ -267,7 +156,12 @@ fn copy_wide(dst: &mut [u16], text: &str) {
 }
 
 fn tray_tip() -> String {
-    format!("HDR Snip: {}", settings::hotkey().name())
+    let state = if hotkey::is_paused() {
+        tr(" (en pausa)", " (paused)")
+    } else {
+        ""
+    };
+    format!("HDR Snip: {}{state}", settings::hotkey().name())
 }
 
 fn main_hwnd() -> HWND {
@@ -353,7 +247,7 @@ fn notify_settings_failed() {
     );
 }
 
-pub fn hotkey_changed(saved: Result<(), String>) {
+fn update_tray_tip() {
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: main_hwnd(),
@@ -365,6 +259,11 @@ pub fn hotkey_changed(saved: Result<(), String>) {
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
+}
+
+pub fn hotkey_changed(saved: Result<(), String>) {
+    hotkey::apply();
+    update_tray_tip();
     match saved {
         Ok(()) => notify_ready(tr("Tecla cambiada", "Key changed")),
         Err(_) => notify_settings_failed(),
@@ -500,7 +399,7 @@ fn show_tray_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_CAPTURE_NOW, PCWSTR(cap_w.as_ptr()));
             let pause_flags = MF_STRING
-                | if PAUSED.load(Ordering::Relaxed) {
+                | if hotkey::is_paused() {
                     MF_CHECKED
                 } else {
                     MF_UNCHECKED
@@ -521,6 +420,7 @@ fn show_tray_menu(hwnd: HWND) {
             let _ = AppendMenuW(menu, auto_flags, CMD_AUTOSTART, &auto_w);
             let start_flags = MF_STRING | check(Shortcut::StartMenu);
             let _ = AppendMenuW(menu, start_flags, CMD_START_MENU, &start_w);
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(exit_w.as_ptr()));
 
             let mut pt = POINT::default();
@@ -550,7 +450,9 @@ fn trigger_snip() {
                 "captura abierta {}x{} hdr={} {:.0} ms",
                 screen.width, screen.height, screen.hdr_info.hdr_enabled, screen.capture_ms
             ));
+            hotkey::need_hook(hotkey::FOR_OVERLAY, true);
             overlay::show_overlay(screen, || {
+                hotkey::need_hook(hotkey::FOR_OVERLAY, false);
                 OVERLAY_OPEN.store(false, Ordering::SeqCst);
             });
         }
@@ -574,7 +476,7 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_TRIGGER_SNIP => {
+        WM_TRIGGER_SNIP | WM_HOTKEY => {
             trigger_snip();
             LRESULT(0)
         }
@@ -594,8 +496,8 @@ unsafe extern "system" fn main_wnd_proc(
             match cmd {
                 CMD_CAPTURE_NOW => trigger_snip(),
                 CMD_TOGGLE_PAUSE => {
-                    let prev = PAUSED.load(Ordering::Relaxed);
-                    PAUSED.store(!prev, Ordering::Relaxed);
+                    hotkey::toggle_pause();
+                    update_tray_tip();
                 }
                 CMD_CHANGE_KEY => {
                     picker::open(GetModuleHandleW(None).unwrap_or_default().into());
@@ -740,16 +642,24 @@ fn main() {
         Ordering::SeqCst,
     );
     add_tray_icon(hwnd, icon);
+    if !cfg!(debug_assertions) {
+        settings::repair_shortcuts();
+    }
     if first_run {
-        if !cfg!(debug_assertions) && !Shortcut::StartMenu.exists() {
-            let _ = Shortcut::StartMenu.set(true);
-        }
-        notify_ready(tr("HDR Snip está listo", "HDR Snip is ready"));
+        let added = !cfg!(debug_assertions)
+            && !Shortcut::StartMenu.exists()
+            && Shortcut::StartMenu.set(true).is_ok();
+        notify_ready(if added {
+            tr(
+                "HDR Snip está listo y añadido al menú Inicio",
+                "HDR Snip is ready and added to the Start menu",
+            )
+        } else {
+            tr("HDR Snip está listo", "HDR Snip is ready")
+        });
     }
 
-    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0) }
-        .expect("Failed to install keyboard hook");
-    HOOK_HANDLE.store(hook.0 as isize, Ordering::SeqCst);
+    hotkey::start(hwnd);
 
     unsafe {
         let mut msg = MSG::default();
@@ -757,7 +667,6 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let _ = UnhookWindowsHookEx(hook);
         diag::log("--- cerrado con normalidad");
         let _ = DestroyIcon(icon);
     }
