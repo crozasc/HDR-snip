@@ -67,6 +67,7 @@ const CMD_AUTOSTART: usize = 1007;
 const CMD_START_MENU: usize = 1008;
 const CMD_LANG_EN: usize = 1009;
 const CMD_LANG_ES: usize = 1010;
+const CMD_HISTORY: usize = 1011;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
@@ -338,6 +339,11 @@ fn show_tray_menu(hwnd: HWND) {
     separator();
     add(MF_ENABLED, CMD_OPEN_FOLDER, tr("Abrir carpeta de capturas", "Open screenshots folder"));
     add(MF_ENABLED, CMD_CHANGE_FOLDER, tr("Cambiar carpeta...", "Change folder..."));
+    add(
+        check(!settings::clipboard_history()),
+        CMD_HISTORY,
+        tr("Excluir del historial del portapapeles", "Exclude from clipboard history"),
+    );
     separator();
     let (autostart, start_menu) = (Shortcut::Autostart.exists(), Shortcut::StartMenu.exists());
     add(check(autostart), CMD_AUTOSTART, tr("Iniciar con Windows", "Start with Windows"));
@@ -437,6 +443,11 @@ unsafe extern "system" fn main_wnd_proc(
                 CMD_START_MENU => toggle_shortcut(Shortcut::StartMenu),
                 CMD_LANG_EN => change_language(Lang::En),
                 CMD_LANG_ES => change_language(Lang::Es),
+                CMD_HISTORY => {
+                    if settings::set_clipboard_history(!settings::clipboard_history()).is_err() {
+                        notify_settings_failed();
+                    }
+                }
                 CMD_EXIT => {
                     let _ = DestroyWindow(hwnd);
                 }
