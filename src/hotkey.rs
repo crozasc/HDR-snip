@@ -1,5 +1,5 @@
 //! Tecla de captura. Se registra con `RegisterHotKey`; el hook de teclado va en su propio hilo y
-//! solo está puesto cuando hace falta (tecla ocupada por otro programa, elegir tecla o captura abierta).
+//! solo está puesto cuando hace falta (Impr Pant, tecla ocupada, elegir tecla o captura abierta).
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU32, AtomicU8, Ordering};
 
@@ -97,9 +97,15 @@ unsafe fn hook_loop() {
     }
 }
 
-/// Teclas que `RegisterHotKey` no distingue del teclado numérico, y F12, reservada por Windows.
+/// Teclas con las que `RegisterHotKey` no sirve aunque diga que sí:
+/// - Impr Pant y las combinaciones con Win: Windows 11 se las queda y abre su propio recorte.
+/// - Las de navegación: no las distingue del teclado numérico.
+/// - F12 está reservada por Windows.
 fn only_by_hook(hk: Hotkey) -> bool {
-    hk.is_nav() || (hk.vk == 0x7B && hk.mods == 0)
+    hk.vk == 0x2C
+        || hk.mods & settings::MOD_WIN != 0
+        || hk.is_nav()
+        || (hk.vk == 0x7B && hk.mods == 0)
 }
 
 fn register(hwnd: HWND, hk: Hotkey) -> bool {
@@ -278,6 +284,13 @@ mod tests {
         (by_register, by_hook)
     }
 
+    #[test]
+    fn windows_keeps_some_keys_for_itself() {
+        assert!(only_by_hook(Hotkey::unpack(0x2C)));
+        assert!(only_by_hook(Hotkey::unpack(0x53 | (settings::MOD_WIN as u32) << 16)));
+        assert!(!only_by_hook(Hotkey::unpack(0x77)), "F8 se registra");
+    }
+
     /// Mantiene pulsada Ctrl + F22 (con repetición) y la suelta.
     fn press() -> (u32, u32) {
         received();
@@ -325,9 +338,14 @@ mod tests {
             UnregisterHotKey(other, HOTKEY_ID).unwrap();
             apply();
             assert_eq!(press(), (1, 0), "registrada otra vez");
-            let print_screen = Hotkey::unpack(0x2C);
-            println!("Impr Pant se puede registrar: {}", register(other, print_screen));
-            let _ = UnregisterHotKey(other, HOTKEY_ID);
+            // Impr Pant, la de fábrica: siempre por el hook, para que Windows no se la quede.
+            settings::set_hotkey(Hotkey::unpack(0x2C)).unwrap();
+            apply();
+            received();
+            send(0x2C, false);
+            send(0x2C, true);
+            assert_eq!(received(), (0, 1), "Impr Pant");
+            need_hook(FOR_TRIGGER, false);
             let _ = UnregisterHotKey(main, HOTKEY_ID);
             let _ = DestroyWindow(other);
             let _ = DestroyWindow(main);

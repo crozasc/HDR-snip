@@ -52,7 +52,7 @@ Junto al programa hay un archivo `hdr-snip.log` con la hora de cada captura y lo
 ## Límites
 
 - En juegos y vídeos HDR, lo que brilla más que el blanco normal se ve blanco.
-- Si otro programa ya usa la misma tecla y la ventana activa se abrió como administrador, la tecla puede no responder. Usa el icono de la bandeja.
+- Si la ventana activa se abrió como administrador, Impr Pant no responde (o abre el recorte de Windows). Usa el icono de la bandeja o elige otra tecla, como F9.
 - Necesita Windows 10 (1903 o posterior) u 11, de 64 bits.
 
 ## Desinstalar
