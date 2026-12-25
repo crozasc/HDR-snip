@@ -108,6 +108,10 @@ fn write_bgra_png(
     encoder.set_color(png::ColorType::Rgb);
     encoder.set_depth(png::BitDepth::Eight);
     encoder.set_compression(compression);
+    // Elige el mejor filtro para cada fila: ocupa menos y, en capturas sencillas, tarda menos.
+    encoder.set_adaptive_filter(png::AdaptiveFilterType::Adaptive);
+    // Los píxeles ya son sRGB: así los programas de edición no tienen que suponerlo.
+    encoder.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
     let mut writer = encoder.write_header().map_err(|e| e.to_string())?;
     let mut stream = writer.stream_writer().map_err(|e| e.to_string())?;
 
@@ -324,6 +328,7 @@ mod tests {
         let mut decoded = vec![0u8; reader.output_buffer_size()];
         let info = reader.next_frame(&mut decoded).expect("frame");
         assert_eq!((info.width, info.height), (1, 1));
+        assert!(reader.info().srgb.is_some(), "el archivo dice que es sRGB");
         assert_eq!(&decoded[..3], &[255, 128, 64]);
 
         // Also validate zero-copy CF_DIB packing + GlobalFree Drop guard

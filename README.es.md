@@ -48,6 +48,13 @@ Haz clic derecho en el icono de la bandeja:
 
 Junto al programa hay un archivo `hdr-snip.log` con la hora de cada captura y los errores. No contiene imágenes. La versión aparece en la primera línea del menú de la bandeja.
 
+## Privacidad
+
+- **Sin internet:** el programa no contiene código de red. No busca actualizaciones ni envía datos.
+- **Teclado:** para recibir Impr Pant antes que Windows, el programa intercepta el teclado, así que Windows le pasa cada tecla que pulsas mientras está abierto. Solo comprueba si es la tecla de captura; no guarda ni envía ninguna. Ocurre lo mismo si eliges Re Pág, Av Pág, Fin, Inicio, Insertar, Suprimir, F12, una combinación con Win o una tecla que ya usa otro programa. Con otras teclas, como F9, solo lo hace mientras hay una captura abierta o estás cambiando la tecla. **Pausar tecla** también lo desactiva.
+- **Portapapeles:** al copiar, y también al guardar, la imagen queda en el portapapeles. Si en Windows están activados el historial (Win + V) o la sincronización entre dispositivos, la imagen puede quedar ahí o llegar a tus otros equipos. Ambos se desactivan en **Configuración > Sistema > Portapapeles**.
+- **Archivos:** además de tus capturas, solo escribe `hdr-snip.ini` (ajustes), `hdr-snip.log` y sus accesos directos. El registro no contiene teclas, títulos de ventanas ni imágenes.
+
 ## Límites
 
 - En juegos y vídeos HDR, lo que brilla más que el blanco normal se ve blanco.

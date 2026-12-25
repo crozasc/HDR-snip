@@ -1,6 +1,6 @@
 [package]
 name = "hdr-snip"
-version = "0.4.3"
+version = "0.4.4"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/crozasc/HDR-snip"
@@ -8,6 +8,8 @@ description = "Capturas de pantalla con colores correctos en monitores HDR para 
 
 [dependencies]
 png = "0.17"
+# Solo para que `png` comprima con zlib-rs: guardar en 4K tarda unas 4 veces menos.
+flate2 = { version = "1.1", features = ["zlib-rs"] }
 
 [dependencies.windows]
 version = "0.58"
