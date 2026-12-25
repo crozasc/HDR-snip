@@ -16,7 +16,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Foundation::{
-    BOOL, ERROR_TIMEOUT, E_FAIL, E_POINTER, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE,
+    BOOL, ERROR_TIMEOUT, E_FAIL, E_POINTER, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -25,6 +25,9 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice;
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, HDC, HMONITOR, MONITORINFOEXW,
     MONITOR_DEFAULTTOPRIMARY,
@@ -35,7 +38,11 @@ use windows::Win32::System::WinRT::Direct3D11::{
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetClassNameW, GetCursorPos, GetLayeredWindowAttributes, GetWindowLongPtrW,
+    IsIconic, IsWindowVisible, GWL_EXSTYLE, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA,
+    WS_EX_LAYERED, WS_EX_TRANSPARENT,
+};
 
 use crate::diag::log;
 use crate::dib::Dib;
@@ -97,6 +104,8 @@ pub struct CapturedScreen {
     /// Esquina superior izquierda de la imagen en el escritorio.
     pub origin: POINT,
     pub monitors: Vec<MonitorArea>,
+    /// Ventanas visibles dentro de la imagen, de la más cercana a la más lejana.
+    pub windows: Vec<RECT>,
     pub bgra: Dib,
     pub capture_ms: f64,
 }
@@ -122,6 +131,12 @@ impl CapturedScreen {
                 dx * dx + dy * dy
             })
             .unwrap_or(0)
+    }
+
+    /// Ventana que se ve en ese punto.
+    pub fn window_at(&self, x: i32, y: i32) -> Option<RECT> {
+        let inside = |r: &&RECT| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y);
+        self.windows.iter().find(inside).copied()
     }
 
     pub fn full_rect(&self) -> RECT {
@@ -173,6 +188,73 @@ fn all_monitors() -> Vec<HMONITOR> {
         );
     }
     list
+}
+
+/// Posición de la ventana en el escritorio, o `None` si no se ve o no se puede pulsar.
+fn window_rect(hwnd: HWND) -> Option<RECT> {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        if style & WS_EX_TRANSPARENT.0 != 0 {
+            return None;
+        }
+        let (mut alpha, mut flags) = (255u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+        if style & WS_EX_LAYERED.0 != 0
+            && GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).is_ok()
+            && flags.0 & LWA_ALPHA.0 != 0
+            && alpha == 0
+        {
+            return None;
+        }
+        // Windows oculta así las apps en segundo plano y las de otros escritorios virtuales.
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as *mut _, 4);
+        if cloaked != 0 {
+            return None;
+        }
+        let mut class = [0u16; 32];
+        let len = GetClassNameW(hwnd, &mut class) as usize;
+        let class = String::from_utf16_lossy(&class[..len]);
+        if matches!(class.as_str(), "Progman" | "WorkerW") {
+            return None; // el escritorio
+        }
+        // Sin la sombra ni el borde invisible que sí incluye `GetWindowRect`.
+        let mut r = RECT::default();
+        let size = std::mem::size_of::<RECT>() as u32;
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut _ as *mut _,
+            size,
+        )
+        .ok()?;
+        Some(r)
+    }
+}
+
+/// Ventanas visibles recortadas a la imagen, en el orden en que se tapan unas a otras.
+fn visible_windows(desktop: RECT) -> Vec<RECT> {
+    unsafe extern "system" fn add(hwnd: HWND, data: LPARAM) -> BOOL {
+        if let Some(r) = window_rect(hwnd) {
+            (*(data.0 as *mut Vec<RECT>)).push(r);
+        }
+        BOOL(1)
+    }
+    let mut list: Vec<RECT> = Vec::new();
+    unsafe {
+        let _ = EnumWindows(Some(add), LPARAM(&mut list as *mut _ as isize));
+    }
+    list.into_iter()
+        .map(|r| RECT {
+            left: r.left.max(desktop.left) - desktop.left,
+            top: r.top.max(desktop.top) - desktop.top,
+            right: r.right.min(desktop.right) - desktop.left,
+            bottom: r.bottom.min(desktop.bottom) - desktop.top,
+        })
+        .filter(|r| r.right - r.left >= 16 && r.bottom - r.top >= 16)
+        .collect()
 }
 
 fn monitor_scale(hmon: HMONITOR) -> f32 {
@@ -481,6 +563,8 @@ pub fn capture_desktop() -> Result<CapturedScreen> {
         }
     }
 
+    let windows = visible_windows(desktop);
+
     // Se arrancan todas antes de esperar a ninguna: así son casi del mismo instante.
     let captures: Vec<Result<MonitorCapture>> = found
         .iter()
@@ -513,6 +597,7 @@ pub fn capture_desktop() -> Result<CapturedScreen> {
             y: desktop.top,
         },
         monitors,
+        windows,
         bgra,
         capture_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })
@@ -522,6 +607,9 @@ pub fn capture_desktop() -> Result<CapturedScreen> {
 pub mod tests {
     use super::*;
     use windows::Win32::System::Com::CoIncrementMTAUsage;
+    use windows::Win32::UI::HiDpi::{
+        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
 
     /// Escritorio de mentira con los monitores indicados: posición y escala.
     pub fn fake_desktop(rects: &[(RECT, f32)], hdr: bool) -> CapturedScreen {
@@ -546,6 +634,7 @@ pub mod tests {
                     },
                 })
                 .collect(),
+            windows: Vec::new(),
             bgra: Dib::new(width, height).unwrap(),
             capture_ms: 0.0,
         }
@@ -582,8 +671,10 @@ pub mod tests {
         // `main` deja COM iniciado mientras vive el proceso. Cada prueba va en un hilo que termina, y
         // al apagarse COM Windows descarga DLL que aún usan sus propios hilos.
         unsafe { CoIncrementMTAUsage() }.unwrap();
+        unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
         for _ in 0..5 {
             let s = capture_desktop().unwrap();
+            println!("ventanas: {:?}", s.windows);
             println!("{}x{} {:.0} ms {:?}", s.width, s.height, s.capture_ms, s.monitors);
             assert!(s.bgra.pixels().as_chunks::<4>().0.iter().all(|p| p[3] == 255));
         }

@@ -16,7 +16,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, VK_C, VK_ESCAPE, VK_F, VK_RETURN, VK_S,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, SetFocus, VIRTUAL_KEY, VK_C, VK_CONTROL, VK_DOWN,
+    VK_ESCAPE, VK_F, VK_LEFT, VK_RETURN, VK_RIGHT, VK_S, VK_SHIFT, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, CreateWindowExW, DefWindowProcW, DestroyWindow, GetCursorPos,
@@ -69,6 +70,7 @@ const COL_ICON_ROSE: Rgba = Rgba::rgb(253, 164, 175);
 const COL_FRAME_LIGHT: Rgba = Rgba::new(229, 231, 235, 245);
 const COL_FRAME_DARK: Rgba = Rgba::new(0, 0, 0, 170);
 const COL_HDR_DOT: Rgba = Rgba::rgb(16, 185, 129);
+const COL_WINDOW: Rgba = Rgba::rgb(52, 211, 153);
 
 const fn colorref(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
@@ -105,7 +107,6 @@ struct ButtonLayout {
     icon_cx: f32,
     text_x: i32,
     keycap_rect: RECT,
-    sub_keycap_rect: Option<RECT>,
 }
 
 struct OverlayState {
@@ -132,6 +133,12 @@ struct OverlayState {
     hint: Option<HintLayout>,
     /// El último clic fue en un botón: el segundo de un doble clic no debe copiar.
     clicked_button: bool,
+    /// El último clic seleccionó una ventana: el segundo de un doble clic la copia.
+    clicked_window: bool,
+    /// Ventana bajo el cursor mientras no hay selección.
+    hover_win: Option<RECT>,
+    /// Última posición del ratón, para la lupa.
+    cursor: POINT,
     bar_rect: RECT,
     divider_x: i32,
     buttons: Vec<ButtonLayout>,
@@ -204,15 +211,81 @@ impl OverlayState {
         }
     }
 
+    fn cursor_monitor(&self) -> usize {
+        let mut pt = POINT::default();
+        let _ = unsafe { GetCursorPos(&mut pt) };
+        let o = self.screen.origin;
+        self.screen.monitor_at(pt.x - o.x, pt.y - o.y)
+    }
+
     /// Selecciona un monitor entero; si ya lo estaba y hay más, todos.
     fn select_full(&mut self, mon: usize) {
         let target = self.screen.monitors[mon].rect;
         let whole = self.screen.monitors.len() > 1 && self.sel_valid() && self.normalized_sel() == target;
         self.set_monitor(mon);
-        self.sel = if whole { self.screen.full_rect() } else { target };
+        self.select_rect(if whole { self.screen.full_rect() } else { target });
+    }
+
+    fn select_rect(&mut self, r: RECT) {
+        self.sel = r;
         self.has_selection = true;
         self.drag_mode = DragMode::None;
         self.compute_toolbar();
+    }
+
+    /// Mueve la selección o, con `resize`, su esquina inferior derecha. No sale de la imagen.
+    fn nudge(&mut self, dx: i32, dy: i32, resize: bool) {
+        if !self.sel_valid() || self.drag_mode != DragMode::None {
+            return;
+        }
+        let mut r = self.normalized_sel();
+        let (w, h) = (self.screen.width as i32, self.screen.height as i32);
+        if resize {
+            r.right = (r.right + dx).clamp((r.left + 4).min(w), w);
+            r.bottom = (r.bottom + dy).clamp((r.top + 4).min(h), h);
+        } else {
+            let dx = dx.clamp(-r.left, w - r.right);
+            let dy = dy.clamp(-r.top, h - r.bottom);
+            r = RECT {
+                left: r.left + dx,
+                top: r.top + dy,
+                right: r.right + dx,
+                bottom: r.bottom + dy,
+            };
+        }
+        self.sel = r;
+        let v = self.visible_sel();
+        if v.right <= v.left || v.bottom <= v.top {
+            // Ha pasado entera a otro monitor: los botones la siguen.
+            let center = ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+            self.set_monitor(self.screen.monitor_at(center.0, center.1));
+        }
+        self.compute_toolbar();
+    }
+
+    /// Ventana que se seleccionaría con un clic: no debajo de la ayuda.
+    fn clickable_window(&self, x: i32, y: i32) -> Option<RECT> {
+        let on_hint = self.hint.is_some_and(|h| {
+            (h.bar.left..h.bar.right).contains(&x) && (h.bar.top..h.bar.bottom).contains(&y)
+        });
+        if on_hint || self.sel_valid() {
+            return None;
+        }
+        self.screen.window_at(x, y)
+    }
+
+    /// Esquina superior izquierda de la lupa: junto al cursor y sin salir del monitor.
+    fn loupe_pos(&self, side: i32) -> (i32, i32) {
+        let m = self.mon_rect();
+        let gap = self.px(22.0);
+        let place = |at: i32, hi: i32| {
+            if at + gap + side + 4 <= hi {
+                at + gap
+            } else {
+                at - gap - side
+            }
+        };
+        (place(self.cursor.x, m.right), place(self.cursor.y, m.bottom))
     }
 
     fn hit_handle(&self, x: i32, y: i32) -> DragMode {
@@ -260,9 +333,9 @@ impl OverlayState {
         let m = self.mon_rect();
         // Con un monitor ya seleccionado, el botón pasa a seleccionarlos todos.
         let full_label = if self.screen.monitors.len() > 1 && self.normalized_sel() == m {
-            tr("Todas", "All")
+            tr("Todas las pantallas", "All screens")
         } else {
-            tr("Pantalla", "Full")
+            tr("Pantalla completa", "Full screen")
         };
 
         let tmp_dc = unsafe { CreateCompatibleDC(HDC::default()) };
@@ -272,7 +345,6 @@ impl OverlayState {
         let w_kbd_s = measure_text_w(tmp_dc, self.font_keycap, "S");
         let w_kbd_f = measure_text_w(tmp_dc, self.font_keycap, "F");
         let w_kbd_esc = measure_text_w(tmp_dc, self.font_keycap, "Esc");
-        let w_kbd_c = measure_text_w(tmp_dc, self.font_keycap, "C");
         unsafe {
             let _ = DeleteDC(tmp_dc);
         }
@@ -284,8 +356,6 @@ impl OverlayState {
         let icon_w = self.px(14.0);
         let kbd_h = self.px(19.0);
         let kbd_pad_x = self.px(6.0);
-        let kbd_gap = self.px(4.0);
-        let cw_c = (w_kbd_c + kbd_pad_x * 2).max(self.px(19.0));
         let arrow_w = self.px(21.0);
 
         struct Spec {
@@ -294,7 +364,6 @@ impl OverlayState {
             keycap: &'static str,
             label_w: i32,
             kbd_w: i32,
-            kbd_first_w: Option<i32>,
             pad_l: i32,
             pad_r: i32,
             gap_icon_lbl: i32,
@@ -305,10 +374,9 @@ impl OverlayState {
             Spec {
                 kind: ToolbarBtn::Copy,
                 label: tr("Copiar", "Copy"),
-                keycap: "C",
+                keycap: "",
                 label_w: w_copy,
-                kbd_w: cw_c + kbd_gap + arrow_w,
-                kbd_first_w: Some(cw_c),
+                kbd_w: arrow_w,
                 pad_l: self.px(11.0),
                 pad_r: self.px(9.0),
                 gap_icon_lbl: self.px(7.0),
@@ -320,7 +388,6 @@ impl OverlayState {
                 keycap: "S",
                 label_w: w_save,
                 kbd_w: (w_kbd_s + kbd_pad_x * 2).max(self.px(19.0)),
-                kbd_first_w: None,
                 pad_l: self.px(10.0),
                 pad_r: self.px(9.0),
                 gap_icon_lbl: self.px(6.0),
@@ -332,7 +399,6 @@ impl OverlayState {
                 keycap: "F",
                 label_w: w_full,
                 kbd_w: (w_kbd_f + kbd_pad_x * 2).max(self.px(19.0)),
-                kbd_first_w: None,
                 pad_l: self.px(10.0),
                 pad_r: self.px(9.0),
                 gap_icon_lbl: self.px(6.0),
@@ -344,7 +410,6 @@ impl OverlayState {
                 keycap: "Esc",
                 label_w: 0,
                 kbd_w: (w_kbd_esc + kbd_pad_x * 2).max(self.px(28.0)),
-                kbd_first_w: None,
                 pad_l: self.px(9.0),
                 pad_r: self.px(9.0),
                 gap_icon_lbl: 0,
@@ -402,30 +467,11 @@ impl OverlayState {
             let text_x = cx + sp.pad_l + icon_w + sp.gap_icon_lbl;
             let kbd_x = cx + bw - sp.pad_r - sp.kbd_w;
 
-            let (keycap_rect, sub_keycap_rect) = if let Some(cw) = sp.kbd_first_w {
-                let first = RECT {
-                    left: kbd_x,
-                    top: kbd_y,
-                    right: kbd_x + cw,
-                    bottom: kbd_y + kbd_h,
-                };
-                let second = RECT {
-                    left: kbd_x + cw + kbd_gap,
-                    top: kbd_y,
-                    right: kbd_x + sp.kbd_w,
-                    bottom: kbd_y + kbd_h,
-                };
-                (first, Some(second))
-            } else {
-                (
-                    RECT {
-                        left: kbd_x,
-                        top: kbd_y,
-                        right: kbd_x + sp.kbd_w,
-                        bottom: kbd_y + kbd_h,
-                    },
-                    None,
-                )
+            let keycap_rect = RECT {
+                left: kbd_x,
+                top: kbd_y,
+                right: kbd_x + sp.kbd_w,
+                bottom: kbd_y + kbd_h,
             };
 
             self.buttons.push(ButtonLayout {
@@ -441,7 +487,6 @@ impl OverlayState {
                 icon_cx,
                 text_x,
                 keycap_rect,
-                sub_keycap_rect,
             });
 
             if idx == 2 {
@@ -615,7 +660,7 @@ impl OverlayState {
             let hdr = self.screen.monitors[self.mon].hdr_info.hdr_enabled;
             let dim_w = measure_text_w(mem_dc, self.font_mono, &dim_str);
             let hdr_w = if hdr {
-                measure_text_w(mem_dc, self.font_ui_med, "HDR→sRGB")
+                measure_text_w(mem_dc, self.font_ui_med, "HDR")
             } else {
                 0
             };
@@ -683,7 +728,25 @@ impl OverlayState {
                 canvas.fill_circle(dot_cx, dot_cy, 2.8 * s, COL_HDR_DOT);
             }
             dim_pill_info = Some((pr, dim_str, hdr));
+
+            if !matches!(self.drag_mode, DragMode::None | DragMode::Moving) {
+                let (cells, cell) = (15, self.px(8.0));
+                let at = self.loupe_pos(cells * cell);
+                let center = (self.cursor.x, self.cursor.y);
+                canvas.draw_loupe(self.screen.bgra.pixels(), center, at, cells, cell);
+            }
         } else {
+            if let Some(r) = self.hover_win {
+                let t = self.px(2.0).max(2);
+                for (t, col) in [(t + 1, COL_FRAME_DARK), (t, COL_WINDOW)] {
+                    let (x, y) = (r.left, r.top);
+                    let (rw, rh) = (r.right - r.left, r.bottom - r.top);
+                    canvas.fill_rect_i32(x, y, rw, t, col);
+                    canvas.fill_rect_i32(x, r.bottom - t, rw, t, col);
+                    canvas.fill_rect_i32(x, y + t, t, rh - t * 2, col);
+                    canvas.fill_rect_i32(r.right - t, y + t, t, rh - t * 2, col);
+                }
+            }
             let hl = compute_hint_layout(self, mem_dc);
             let hr = hl.bar;
             let hw = (hr.right - hr.left) as f32;
@@ -862,24 +925,9 @@ impl OverlayState {
                 };
                 canvas.fill_round_rect(kr.left as f32, kr.top as f32, kw, kh, kbd_rad, kbg);
                 canvas.stroke_round_rect(kr.left as f32, kr.top as f32, kw, kh, kbd_rad, 1.0, kbd);
-                if let Some(sub) = b.sub_keycap_rect {
-                    let sw = (sub.right - sub.left) as f32;
-                    canvas.fill_round_rect(sub.left as f32, sub.top as f32, sw, kh, kbd_rad, kbg);
-                    canvas.stroke_round_rect(
-                        sub.left as f32,
-                        sub.top as f32,
-                        sw,
-                        kh,
-                        kbd_rad,
-                        1.0,
-                        kbd,
-                    );
-                    canvas.draw_icon_return(
-                        sub.left as f32 + sw * 0.5,
-                        sub.top as f32 + kh * 0.5,
-                        s,
-                        COL_ICON_WHITE,
-                    );
+                if b.kind == ToolbarBtn::Copy {
+                    let (cx, cy) = (kr.left as f32 + kw * 0.5, kr.top as f32 + kh * 0.5);
+                    canvas.draw_icon_return(cx, cy, s, COL_ICON_WHITE);
                 }
             }
         }
@@ -921,7 +969,7 @@ impl OverlayState {
                     };
                     draw_str(
                         mem_dc,
-                        "HDR→sRGB",
+                        "HDR",
                         &mut hr_t,
                         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                     );
@@ -933,7 +981,7 @@ impl OverlayState {
                 let mut r1 = hl.txt_drag;
                 draw_str(
                     mem_dc,
-                    tr("Arrastra para recortar", "Drag to crop"),
+                    tr("Arrastra, o pulsa una ventana", "Drag, or click a window"),
                     &mut r1,
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
@@ -1056,7 +1104,7 @@ struct HintLayout {
 
 fn compute_hint_layout(st: &OverlayState, dc: HDC) -> HintLayout {
     let m = st.mon_rect();
-    let w_drag = measure_text_w(dc, st.font_ui_med, tr("Arrastra para recortar", "Drag to crop"));
+    let w_drag = measure_text_w(dc, st.font_ui_med, tr("Arrastra, o pulsa una ventana", "Drag, or click a window"));
     let w_full = measure_text_w(dc, st.font_ui_med, tr("Pantalla completa", "Full screen"));
     let w_esc = measure_text_w(dc, st.font_ui_med, tr("Salir", "Exit"));
     let w_kf = (measure_text_w(dc, st.font_keycap, "F") + st.px(12.0)).max(st.px(19.0));
@@ -1270,6 +1318,9 @@ fn build_overlay_state(
         hover_btn: None,
         hint: None,
         clicked_button: false,
+        clicked_window: false,
+        hover_win: None,
+        cursor: POINT::default(),
         bar_rect: RECT::default(),
         divider_x: 0,
         buttons: Vec::new(),
@@ -1277,8 +1328,9 @@ fn build_overlay_state(
     };
     let mut pt = POINT::default();
     let _ = unsafe { GetCursorPos(&mut pt) };
-    let mon = st.screen.monitor_at(pt.x - st.screen.origin.x, pt.y - st.screen.origin.y);
-    st.set_monitor(mon);
+    let (x, y) = (pt.x - st.screen.origin.x, pt.y - st.screen.origin.y);
+    st.set_monitor(st.screen.monitor_at(x, y));
+    st.hover_win = st.screen.window_at(x, y);
     Ok(st)
 }
 
@@ -1462,10 +1514,7 @@ fn execute_action(hwnd: HWND, st: &mut OverlayState, action: ToolbarBtn) {
             }
         }
         ToolbarBtn::Full => {
-            let mut pt = POINT::default();
-            let _ = unsafe { GetCursorPos(&mut pt) };
-            let o = st.screen.origin;
-            st.select_full(st.screen.monitor_at(pt.x - o.x, pt.y - o.y));
+            st.select_full(st.cursor_monitor());
             redraw(hwnd);
         }
         ToolbarBtn::Cancel => unsafe {
@@ -1478,7 +1527,9 @@ fn execute_action(hwnd: HWND, st: &mut OverlayState, action: ToolbarBtn) {
 /// Teclas de la captura cuando otra ventana retiene el foco y el cursor está sobre la captura.
 pub fn offer_key(pressed: Hotkey) -> bool {
     let raw = CURRENT.load(Ordering::Relaxed);
-    let known = [VK_ESCAPE, VK_RETURN, VK_C, VK_S, VK_F];
+    let known = [
+        VK_ESCAPE, VK_RETURN, VK_C, VK_S, VK_F, VK_LEFT, VK_UP, VK_RIGHT, VK_DOWN,
+    ];
     if raw == 0
         || pressed.mods & (settings::MOD_ALT | settings::MOD_WIN) != 0
         || !known.iter().any(|k| k.0 == pressed.vk)
@@ -1505,6 +1556,8 @@ pub fn offer_key(pressed: Hotkey) -> bool {
 
 fn on_left_down(hwnd: HWND, st: &mut OverlayState, x: i32, y: i32) {
     st.clicked_button = false;
+    st.clicked_window = false;
+    st.cursor = POINT { x, y };
     if let Some(btn) = st.hit_toolbar(x, y) {
         st.clicked_button = true;
         execute_action(hwnd, st, btn);
@@ -1563,6 +1616,16 @@ fn finish_drag(hwnd: HWND, st: &mut OverlayState) {
         st.buttons.clear();
     }
     redraw(hwnd);
+}
+
+fn arrow_step(vk: u16) -> Option<(i32, i32)> {
+    match VIRTUAL_KEY(vk) {
+        VK_LEFT => Some((-1, 0)),
+        VK_RIGHT => Some((1, 0)),
+        VK_UP => Some((0, -1)),
+        VK_DOWN => Some((0, 1)),
+        _ => None,
+    }
 }
 
 /// Pide un repintado. Basta con un píxel: `paint_overlay` averigua qué zona cambió de verdad.
@@ -1666,6 +1729,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let sh = st.screen.height as i32;
                 let cx = x.clamp(0, sw);
                 let cy = y.clamp(0, sh);
+                st.cursor = POINT { x: cx, y: cy };
                 if st.drag_mode != DragMode::None || !st.has_selection {
                     let mon = st.screen.monitor_at(x, y);
                     if mon != st.mon {
@@ -1676,8 +1740,10 @@ unsafe extern "system" fn overlay_wnd_proc(
                 match st.drag_mode {
                     DragMode::None => {
                         let hov = st.hit_toolbar(x, y).or(st.hit_hint(x, y));
-                        if hov != st.hover_btn {
+                        let win = st.clickable_window(x, y);
+                        if hov != st.hover_btn || win != st.hover_win {
                             st.hover_btn = hov;
+                            st.hover_win = win;
                             redraw(hwnd);
                         }
                     }
@@ -1749,7 +1815,15 @@ unsafe extern "system" fn overlay_wnd_proc(
                     st.drag_mode == DragMode::Creating
                         && st.hit_hint(st.anchor.x, st.anchor.y) == st.hit_hint(x, y)
                 });
+                let window = (st.drag_mode == DragMode::Creating && st.prev_sel.is_none())
+                    .then(|| st.clickable_window(st.anchor.x, st.anchor.y))
+                    .flatten();
                 finish_drag(hwnd, st);
+                if let Some(r) = window {
+                    st.select_rect(r);
+                    st.clicked_window = true;
+                    redraw(hwnd);
+                }
                 if let Some(btn) = btn {
                     st.clicked_button = true;
                     st.hover_btn = None;
@@ -1769,7 +1843,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                 if std::mem::take(&mut st.clicked_button) {
                     return LRESULT(0);
                 }
-                if inside && st.hit_toolbar(x, y).is_none() {
+                // Los botones pueden haber aparecido justo bajo el cursor: no cuenta como pulsarlos.
+                let same_window = std::mem::take(&mut st.clicked_window);
+                if inside && (same_window || st.hit_toolbar(x, y).is_none()) {
                     execute_action(hwnd, st, ToolbarBtn::Copy);
                 } else {
                     on_left_down(hwnd, st, x, y);
@@ -1794,14 +1870,23 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let vk = wparam.0 as u16;
                 if vk == VK_ESCAPE.0 {
                     execute_action(hwnd, st, ToolbarBtn::Cancel);
-                } else if vk == VK_RETURN.0 || vk == VK_C.0 {
-                    if st.sel_valid() {
-                        execute_action(hwnd, st, ToolbarBtn::Copy);
+                } else if vk == VK_RETURN.0 || vk == VK_C.0 || vk == VK_S.0 {
+                    if !st.sel_valid() && st.drag_mode == DragMode::None {
+                        // Sin selección vale la pantalla donde está el cursor.
+                        st.select_full(st.cursor_monitor());
+                        redraw(hwnd);
                     }
-                } else if vk == VK_S.0 {
                     if st.sel_valid() {
-                        execute_action(hwnd, st, ToolbarBtn::Save);
+                        let save = vk == VK_S.0;
+                        let action = if save { ToolbarBtn::Save } else { ToolbarBtn::Copy };
+                        execute_action(hwnd, st, action);
                     }
+                } else if let Some((dx, dy)) = arrow_step(vk) {
+                    // Estado real de las teclas: el aviso puede venir del hook, sin el foco.
+                    let down = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
+                    let step = if down(VK_SHIFT) { 10 } else { 1 };
+                    st.nudge(dx * step, dy * step, down(VK_CONTROL));
+                    redraw(hwnd);
                 } else if vk == VK_F.0 {
                     execute_action(hwnd, st, ToolbarBtn::Full);
                 }
@@ -1900,9 +1985,19 @@ mod tests {
         }
 
         ui.drag((200, 200), (700, 500));
-        unsafe { OpenClipboard(HWND::default()).unwrap() };
-        // Otro hilo mantiene el portapapeles ocupado, como haria otro programa.
-        unsafe { CloseClipboard().unwrap() };
+        with_busy_clipboard(|| ui.key(VK_RETURN.0));
+        if ui.closed.get() {
+            bad.push("copiar con el portapapeles ocupado pierde la captura");
+        }
+        if !ui.closed.get() {
+            ui.key(VK_ESCAPE.0);
+            assert!(ui.closed.get(), "Esc cierra");
+        }
+        assert!(bad.is_empty(), "{bad:?}");
+    }
+
+    /// Ejecuta `f` con el portapapeles ocupado: copiar falla y no se toca el de verdad.
+    fn with_busy_clipboard(f: impl FnOnce()) {
         let (tx, rx) = std::sync::mpsc::channel();
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let t = std::thread::spawn(move || unsafe {
@@ -1918,17 +2013,84 @@ mod tests {
             let _ = DestroyWindow(owner);
         });
         rx.recv().unwrap();
-        ui.key(VK_RETURN.0);
-        if ui.closed.get() {
-            bad.push("copiar con el portapapeles ocupado pierde la captura");
-        }
+        f();
         done_tx.send(()).unwrap();
         t.join().unwrap();
-        if !ui.closed.get() {
-            ui.key(VK_ESCAPE.0);
-            assert!(ui.closed.get(), "Esc cierra");
+    }
+
+    #[test]
+    fn enter_without_selection_takes_the_screen() {
+        let _one = ONE_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let ui = Ui::open(fake_screen(1200, 800, false));
+        with_busy_clipboard(|| ui.key(VK_RETURN.0));
+        assert!(ui.selected());
+        assert_eq!(get_state(ui.hwnd).unwrap().normalized_sel(), rect(0, 0, 1200, 800));
+        ui.key(VK_ESCAPE.0);
+    }
+
+    #[test]
+    fn click_selects_the_window_in_front() {
+        let _one = ONE_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let mut screen = fake_screen(1200, 800, false);
+        let (front, back) = (rect(300, 200, 700, 500), rect(100, 100, 1000, 700));
+        screen.windows = vec![front, back];
+        let ui = Ui::open(screen);
+        let st = || get_state(ui.hwnd).unwrap();
+
+        ui.send(WM_MOUSEMOVE, 400, 300);
+        assert_eq!(st().hover_win, Some(front));
+        ui.send(WM_MOUSEMOVE, 1100, 750);
+        assert_eq!(st().hover_win, None);
+        ui.click(1100, 750);
+        assert!(!st().sel_valid(), "fuera de las ventanas no selecciona");
+
+        ui.click(200, 600);
+        assert!(ui.selected());
+        assert_eq!(st().normalized_sel(), back);
+        // El segundo clic del doble clic intenta copiar, no crea otra selección.
+        with_busy_clipboard(|| ui.send(WM_LBUTTONDBLCLK, 200, 600));
+        assert_eq!((st().normalized_sel(), st().drag_mode), (back, DragMode::None));
+
+        // Con una selección hecha, un clic fuera la conserva; arrastrar sobre ventanas recorta.
+        ui.click(1100, 50);
+        assert_eq!(st().normalized_sel(), back);
+        ui.drag((1100, 50), (1150, 90));
+        assert_eq!(st().normalized_sel(), rect(1100, 50, 1150, 90));
+        ui.key(VK_ESCAPE.0);
+    }
+
+    #[test]
+    fn arrows_adjust_the_selection() {
+        let mut st = build_overlay_state(two_monitors(), None).unwrap();
+        st.set_monitor(0);
+        st.nudge(1, 1, false);
+        assert!(!st.sel_valid(), "sin selección no hacen nada");
+        st.select_rect(rect(100, 100, 300, 200));
+        st.nudge(1, 0, false);
+        st.nudge(0, -10, false);
+        assert_eq!(st.sel, rect(101, 90, 301, 190));
+        st.nudge(10, 1, true);
+        assert_eq!(st.sel, rect(101, 90, 311, 191));
+        st.nudge(-9999, -9999, true);
+        assert_eq!(st.sel, rect(101, 90, 105, 94), "tamaño mínimo");
+        st.nudge(-9999, -9999, false);
+        assert_eq!(st.sel, rect(0, 0, 4, 4), "no sale de la imagen");
+        st.nudge(9999, 0, false);
+        assert_eq!((st.sel, st.mon), (rect(2096, 0, 2100, 4), 1), "los botones la siguen");
+        assert_eq!(arrow_step(VK_UP.0), Some((0, -1)));
+    }
+
+    #[test]
+    fn loupe_stays_on_its_monitor() {
+        let mut st = build_overlay_state(two_monitors(), None).unwrap();
+        for (mon, x, y) in [(0, 0, 0), (0, 1199, 799), (1, 1200, 0), (1, 2099, 599), (0, 600, 400)] {
+            st.set_monitor(mon);
+            st.cursor = POINT { x, y };
+            let side = 15 * st.px(8.0);
+            let (l, t) = st.loupe_pos(side);
+            let m = st.mon_rect();
+            assert!(l >= m.left && t >= m.top && l + side <= m.right && t + side <= m.bottom);
         }
-        assert!(bad.is_empty(), "{bad:?}");
     }
 
     /// Dos monitores: 1200x800 al 100 % y, a su derecha, 900x600 al 150 %.
@@ -2102,12 +2264,22 @@ mod tests {
             (1, Some(rect(0, 0, 2100, 800))),
             (1, Some(rect(1300, 20, 1340, 60))),
             (0, None),
+            (1, Some(rect(1300, 100, 1900, 400))),
+            (0, Some(rect(300, 300, 700, 500))),
+            (0, None),
         ];
         for (i, (mon, sel)) in steps.into_iter().enumerate() {
             st.set_monitor(mon);
             st.has_selection = sel.is_some();
             st.sel = sel.unwrap_or_default();
             st.compute_toolbar();
+            // Los últimos pasos llevan lupa o una ventana resaltada.
+            st.hover_win = (i % 3 == 1).then(|| rect(40, 60, 1900, 560));
+            st.drag_mode = if i >= 8 { DragMode::ResizeSE } else { DragMode::None };
+            st.cursor = POINT {
+                x: st.sel.right,
+                y: st.sel.bottom,
+            };
             st.render_frame(dc);
             let partial = st.bmp_back.pixels().to_vec();
             st.drawn = None;
@@ -2152,6 +2324,13 @@ mod tests {
                     bottom: if i % 10 == 0 { h } else { rnd(h + 60) - 30 },
                 };
                 st.compute_toolbar();
+                if i % 3 == 0 {
+                    st.drag_mode = DragMode::Creating;
+                    st.cursor = POINT {
+                        x: st.sel.right.clamp(0, w),
+                        y: st.sel.bottom.clamp(0, h),
+                    };
+                }
                 st.render_frame(dc);
             }
             unsafe {

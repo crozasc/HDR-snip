@@ -368,6 +368,44 @@ impl<'a> Canvas<'a> {
         self.draw_line_aa(lx, by, lx + 2.2 * s, by + 2.1 * s, t, col);
     }
 
+    /// Lupa: amplía los píxeles de `src` (del mismo tamaño que el lienzo) alrededor de `center`.
+    /// `cells` es impar y `cell` es el lado de cada píxel ampliado.
+    pub fn draw_loupe(
+        &mut self,
+        src: &[u8],
+        center: (i32, i32),
+        at: (i32, i32),
+        cells: i32,
+        cell: i32,
+    ) {
+        let side = cells * cell;
+        let ((cx, cy), (x, y)) = (center, at);
+        self.fill_rect_i32(x - 2, y - 2, side + 4, side + 4, Rgba::rgb(17, 19, 23));
+        self.fill_rect_i32(x - 1, y - 1, side + 2, side + 2, Rgba::rgb(229, 231, 235));
+        for row in 0..cells {
+            for col in 0..cells {
+                let (sx, sy) = (cx - cells / 2 + col, cy - cells / 2 + row);
+                let inside = (0..self.width).contains(&sx) && (0..self.height).contains(&sy);
+                let color = if inside {
+                    let i = ((sy * self.width + sx) * 4) as usize;
+                    Rgba::rgb(src[i + 2], src[i + 1], src[i])
+                } else {
+                    Rgba::rgb(17, 19, 23)
+                };
+                self.fill_rect_i32(x + col * cell, y + row * cell, cell, cell, color);
+            }
+        }
+        // Marco del píxel central, claro y oscuro para que se vea sobre cualquier color.
+        let (mx, my) = (x + cells / 2 * cell, y + cells / 2 * cell);
+        for (out, col) in [(2, Rgba::rgb(0, 0, 0)), (1, Rgba::rgb(255, 255, 255))] {
+            let (l, t, s) = (mx - out, my - out, cell + out * 2);
+            self.fill_rect_i32(l, t, s, 1, col);
+            self.fill_rect_i32(l, t + s - 1, s, 1, col);
+            self.fill_rect_i32(l, t, 1, s, col);
+            self.fill_rect_i32(l + s - 1, t, 1, s, col);
+        }
+    }
+
     pub fn draw_corner_bracket(
         &mut self,
         corner_x: i32,

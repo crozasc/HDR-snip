@@ -9,7 +9,7 @@ Versión modificada de [HDR Snip](https://github.com/Junior774/hdr-snip), de Jun
 
 1. Descarga `HDR-Snip-Instalador.exe` desde [Releases](https://github.com/crozasc/HDR-snip/releases/latest) y ábrelo. No pide permisos de administrador. Si ya usabas la versión portátil, conserva sus ajustes.
 2. Aparece un icono en la bandeja, junto al reloj.
-3. Pulsa **Impr Pant**, arrastra para recortar y pulsa **Enter** para copiar o **S** para guardar.
+3. Pulsa **Impr Pant**, arrastra para recortar (o haz clic en una ventana) y pulsa **Enter** para copiar o **S** para guardar.
 
 Si prefieres no instalar nada, descarga `HDR-Snip.zip`, descomprímelo en un sitio donde vaya a quedarse y abre `hdr-snip.exe`.
 
@@ -19,10 +19,15 @@ El programa no está firmado, así que Windows puede avisar la primera vez que l
 
 | Tecla | Qué hace |
 |---|---|
+| Clic en una ventana | La selecciona. Con doble clic, la copia |
 | Enter, C o doble clic | Copia la selección |
 | S | Guarda como PNG y también copia |
+| Flechas | Mueven la selección 1 píxel; con Shift, 10 |
+| Ctrl + flechas | Cambian su tamaño |
 | F | Selecciona la pantalla donde está el cursor. Otra vez: todas las pantallas |
 | Esc o clic derecho | Cancela |
+
+Si no has seleccionado nada, **Enter** copia y **S** guarda la pantalla donde está el cursor. Al arrastrar aparece una lupa para acertar con el borde.
 
 Los botones y la ayuda de la parte superior también se pueden pulsar con el ratón.
 
@@ -80,7 +85,7 @@ Screenshots with correct colours on HDR displays (standard displays work too).
 Modified version of [HDR Snip](https://github.com/Junior774/hdr-snip) by Junior774, MIT licensed.
 
 1. Download `HDR-Snip-Instalador.exe` from [Releases](https://github.com/crozasc/HDR-snip/releases/latest) and open it (no administrator rights needed). An icon appears in the tray. To run it without installing, unzip `HDR-Snip.zip` somewhere permanent and open `hdr-snip.exe`.
-2. Press **Print Screen**, drag to crop, then press **Enter** to copy or **S** to save. **F** selects the screen under the cursor (again: all screens), **Esc** cancels. With several monitors you can drag across them.
+2. Press **Print Screen**, drag to crop (or click a window), then press **Enter** to copy or **S** to save. **F** selects the screen under the cursor (again: all screens), **Esc** cancels. The arrow keys move the selection (**Shift**: 10 pixels, **Ctrl**: resize). With nothing selected, **Enter** copies the whole screen. With several monitors you can drag across them.
 3. Right-click the tray icon to change the key or folder, to start with Windows, or to show it in the Start menu (it is added the first time you open it, so you can pin it).
 
 The program is not signed, so Windows may show a warning the first time. It needs 64-bit Windows 10 (1903 or later) or 11.

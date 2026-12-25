@@ -3,7 +3,8 @@
 use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
     InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_WORDBREAK, PAINTSTRUCT,
@@ -86,6 +87,14 @@ pub fn open(hinst: HINSTANCE) {
         if let Ok(hwnd) = hwnd {
             PICK_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
             hotkey::need_hook(hotkey::FOR_PICKER, true);
+            // Barra de título oscura, como el resto de la ventana.
+            let dark = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
@@ -97,7 +106,7 @@ unsafe fn paint(hwnd: HWND) {
     let dc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
-    let bg = CreateSolidBrush(COLORREF(0x0024_1C18));
+    let bg = CreateSolidBrush(COLORREF(0x0017_1311));
     FillRect(dc, &rc, bg);
     let _ = DeleteObject(bg);
 
