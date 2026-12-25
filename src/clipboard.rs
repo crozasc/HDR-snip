@@ -21,6 +21,15 @@ use crate::settings::{self, tr};
 
 const CF_DIB: u32 = 8;
 
+/// Avisos para que una copia no se guarde en el historial (Win + V) ni se envíe a otros equipos.
+/// Los dos últimos son los de Windows, con un cero de 32 bits; el primero, además, lo respetan
+/// otros gestores de portapapeles.
+const PRIVATE_FORMATS: [PCWSTR; 3] = [
+    w!("ExcludeClipboardContentFromMonitorProcessing"),
+    w!("CanIncludeInClipboardHistory"),
+    w!("CanUploadToCloudClipboard"),
+];
+
 struct GlobalBuf(HGLOBAL);
 
 impl GlobalBuf {
@@ -159,6 +168,18 @@ pub fn save_crop_png(screen: &CapturedScreen, rect: RECT, path: &Path) -> Result
     written
 }
 
+/// Con el portapapeles abierto, pide que lo copiado no pase al historial ni a otros equipos.
+fn mark_private() -> Result<(), String> {
+    for name in PRIVATE_FORMATS {
+        let format = unsafe { RegisterClipboardFormatW(name) };
+        if format == 0 {
+            return Err("No se pudo excluir la copia del historial".into());
+        }
+        GlobalBuf::from_bytes(&0u32.to_le_bytes())?.publish(format)?;
+    }
+    Ok(())
+}
+
 pub fn copy_crop_to_clipboard(screen: &CapturedScreen, rect: RECT) -> Result<(), String> {
     let dib_buf = GlobalBuf::from_crop_dib(screen, rect)?;
 
@@ -174,6 +195,7 @@ pub fn copy_crop_to_clipboard(screen: &CapturedScreen, rect: RECT) -> Result<(),
     )?;
     let png_buf = GlobalBuf::from_bytes(&png_bytes)?;
     drop(png_bytes);
+    let keep_private = !settings::clipboard_history();
 
     // Sin ventana dueña, Windows no garantiza que `SetClipboardData` funcione.
     let owner = crate::main_hwnd();
@@ -188,15 +210,18 @@ pub fn copy_crop_to_clipboard(screen: &CapturedScreen, rect: RECT) -> Result<(),
             std::thread::sleep(std::time::Duration::from_millis(30));
         }
         let _ = EmptyClipboard();
-        let dib_res = dib_buf.publish(CF_DIB);
-
-        let cf_png = RegisterClipboardFormatW(w!("PNG"));
-        if cf_png != 0 {
-            let _ = png_buf.publish(cf_png);
+        // Si no se puede excluir del historial, no se copia: el usuario pidió que no quedara ahí.
+        let excluded = if keep_private { mark_private() } else { Ok(()) };
+        let result = excluded.and_then(|()| dib_buf.publish(CF_DIB));
+        if result.is_ok() {
+            let cf_png = RegisterClipboardFormatW(w!("PNG"));
+            if cf_png != 0 {
+                let _ = png_buf.publish(cf_png);
+            }
         }
 
         let _ = CloseClipboard();
-        dib_res
+        result
     }
 }
 
@@ -299,6 +324,54 @@ mod tests {
         let mut out = BufWriter::new(FullDisk);
         let res = write_bgra_png(&px, 200, (0, 0, 200, 100), &mut out, png::Compression::Default);
         assert!(res.is_err());
+    }
+
+    /// Usa una estación de ventanas propia, con su propio portapapeles: el del usuario no se toca.
+    /// Cambia todo el proceso, así que va sola.
+    #[test]
+    #[ignore = "va sola: cargo test history_option -- --ignored"]
+    fn history_option_marks_the_copy() {
+        use windows::Win32::System::DataExchange::{GetClipboardData, IsClipboardFormatAvailable};
+        use windows::Win32::System::StationsAndDesktops::{
+            CreateDesktopW, CreateWindowStationW, SetProcessWindowStation, SetThreadDesktop,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, WS_POPUP};
+
+        let all = 0x1000_0000; // GENERIC_ALL
+        let owner = unsafe {
+            let station = CreateWindowStationW(PCWSTR::null(), 0, all, None).unwrap();
+            SetProcessWindowStation(station).unwrap();
+            let desktop = CreateDesktopW(
+                w!("prueba"), PCWSTR::null(), None, Default::default(), all, None,
+            )
+            .unwrap();
+            SetThreadDesktop(desktop).unwrap();
+            CreateWindowExW(
+                Default::default(), w!("STATIC"), w!("x"), WS_POPUP, 0, 0, 1, 1, None, None, None, None,
+            )
+            .unwrap()
+        };
+        crate::MAIN_HWND.store(owner.0 as isize, std::sync::atomic::Ordering::SeqCst);
+        let screen = fake_desktop(&[(rect(0, 0, 8, 8), 1.0)], false);
+        for allowed in [true, false, true] {
+            let _ = settings::set_clipboard_history(allowed);
+            copy_crop_to_clipboard(&screen, rect(0, 0, 8, 8)).unwrap();
+            unsafe {
+                OpenClipboard(owner).unwrap();
+                assert!(IsClipboardFormatAvailable(CF_DIB).is_ok());
+                assert!(IsClipboardFormatAvailable(RegisterClipboardFormatW(w!("PNG"))).is_ok());
+                for name in PRIVATE_FORMATS {
+                    let format = RegisterClipboardFormatW(name);
+                    assert_eq!(IsClipboardFormatAvailable(format).is_ok(), !allowed);
+                    if !allowed {
+                        let mem = HGLOBAL(GetClipboardData(format).unwrap().0);
+                        assert_eq!(*GlobalLock(mem).cast::<u32>(), 0);
+                        let _ = GlobalUnlock(mem);
+                    }
+                }
+                CloseClipboard().unwrap();
+            }
+        }
     }
 
     use crate::capture::tests::{fake_desktop, rect};

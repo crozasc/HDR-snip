@@ -1,7 +1,7 @@
 //! Ajustes del usuario: idioma, tecla, carpeta de capturas e inicio con Windows.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use windows::core::{Interface, HSTRING, PCWSTR};
@@ -36,6 +36,8 @@ pub enum Lang {
 
 static LANG: AtomicU8 = AtomicU8::new(Lang::En as u8);
 static HOTKEY: AtomicU32 = AtomicU32::new(VK_SNAPSHOT as u32);
+/// Si las capturas copiadas pueden quedar en el historial del portapapeles de Windows.
+static HISTORY: AtomicBool = AtomicBool::new(true);
 static CONFIG: Mutex<Config> = Mutex::new(Config::new());
 
 pub fn tr(es: &'static str, en: &'static str) -> &'static str {
@@ -189,6 +191,7 @@ struct Config {
     hotkey: Hotkey,
     folder: Option<PathBuf>,
     lang: Lang,
+    history: bool,
 }
 
 impl Config {
@@ -197,6 +200,7 @@ impl Config {
             hotkey: Hotkey::DEFAULT,
             folder: None,
             lang: Lang::En,
+            history: true,
         }
     }
 
@@ -223,6 +227,7 @@ impl Config {
                 }
                 // U+FFFD: el archivo no estaba en UTF-8 y la ruta no se puede recuperar.
                 "carpeta" if !v.is_empty() && !v.contains('\u{fffd}') => c.folder = Some(PathBuf::from(v)),
+                "historial" => c.history = v != "0",
                 "idioma" => {
                     c.lang = match v {
                         "es" => Lang::Es,
@@ -241,7 +246,8 @@ impl Config {
         format!(
             "; HDR Snip. Change these settings from the tray icon.\r\n\
              ; tecla = key, carpeta = folder, idioma = language (en, es)\r\n\
-             tecla={},{},{}\r\ncarpeta={}\r\nidioma={}\r\n",
+             ; historial = allow clipboard history (0, 1)\r\n\
+             tecla={},{},{}\r\ncarpeta={}\r\nidioma={}\r\nhistorial={}\r\n",
             self.hotkey.vk,
             self.hotkey.mods,
             self.hotkey.ext as u8,
@@ -252,7 +258,8 @@ impl Config {
             match self.lang {
                 Lang::Es => "es",
                 Lang::En => "en",
-            }
+            },
+            self.history as u8
         )
     }
 }
@@ -296,6 +303,7 @@ pub fn load() -> bool {
     let cfg = Config::parse(&text);
     LANG.store(cfg.lang as u8, Ordering::Relaxed);
     HOTKEY.store(cfg.hotkey.pack(), Ordering::Relaxed);
+    HISTORY.store(cfg.history, Ordering::Relaxed);
     *CONFIG.lock().unwrap() = cfg;
     if first_run {
         let _ = save();
@@ -332,6 +340,16 @@ pub fn hotkey() -> Hotkey {
 pub fn set_hotkey(hk: Hotkey) -> Result<(), String> {
     HOTKEY.store(hk.pack(), Ordering::Relaxed);
     CONFIG.lock().unwrap().hotkey = hk;
+    save()
+}
+
+pub fn clipboard_history() -> bool {
+    HISTORY.load(Ordering::Relaxed)
+}
+
+pub fn set_clipboard_history(allowed: bool) -> Result<(), String> {
+    HISTORY.store(allowed, Ordering::Relaxed);
+    CONFIG.lock().unwrap().history = allowed;
     save()
 }
 
@@ -452,8 +470,10 @@ mod tests {
             hotkey: hk(0x23, 0, true),
             folder: Some(PathBuf::from(r"D:\Mis fotos\ñandú=1")),
             lang: Lang::Es,
+            history: false,
         };
         assert_eq!(Config::parse(&c.to_text()), c);
+        assert!(Config::parse("tecla=44,0,0").history, "ajustes de versiones anteriores");
         assert_eq!(Config::parse(&Config::new().to_text()), Config::new());
         // "65,0,0" es la A sola: no se acepta porque impediría escribir.
         for bad in ["", "tecla=", "tecla=999,0,0", "tecla=65,0,0", "tecla=a,b", "xx", "carpeta=D:\\Im\u{fffd}genes"] {

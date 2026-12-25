@@ -39,6 +39,7 @@ Haz clic derecho en el icono de la bandeja:
 
 - **Cambiar tecla:** acepta teclas como F9 o Fin, y combinaciones como Ctrl + Shift + S.
 - **Abrir carpeta de capturas** y **Cambiar carpeta:** al principio es `Imágenes\Screenshots`. Dentro se crea una carpeta por día.
+- **Excluir del historial del portapapeles:** lo que copies o guardes se puede seguir pegando, pero Windows no lo deja en el historial (Win + V) ni lo envía a tus otros equipos. Viene desactivado.
 - **Iniciar con Windows** y **Mostrar en el menú Inicio:** si mueves el programa, se corrigen solos la próxima vez que lo abras.
 - **Anclarlo:** la primera vez que lo abres se añade al menú Inicio. Búscalo ahí, haz clic derecho y elige **Anclar a Inicio**.
 - **Pausar tecla:** la tecla vuelve a su función normal hasta que quites la pausa.
@@ -52,7 +53,7 @@ Junto al programa hay un archivo `hdr-snip.log` con la hora de cada captura y lo
 
 - **Sin internet:** el programa no contiene código de red. No busca actualizaciones ni envía datos.
 - **Teclado:** para recibir Impr Pant antes que Windows, el programa intercepta el teclado, así que Windows le pasa cada tecla que pulsas mientras está abierto. Solo comprueba si es la tecla de captura; no guarda ni envía ninguna. Ocurre lo mismo si eliges Re Pág, Av Pág, Fin, Inicio, Insertar, Suprimir, F12, una combinación con Win o una tecla que ya usa otro programa. Con otras teclas, como F9, solo lo hace mientras hay una captura abierta o estás cambiando la tecla. **Pausar tecla** también lo desactiva.
-- **Portapapeles:** al copiar, y también al guardar, la imagen queda en el portapapeles. Si en Windows están activados el historial (Win + V) o la sincronización entre dispositivos, la imagen puede quedar ahí o llegar a tus otros equipos. Ambos se desactivan en **Configuración > Sistema > Portapapeles**.
+- **Portapapeles:** al copiar, y también al guardar, la imagen queda en el portapapeles. Si en Windows están activados el historial (Win + V) o la sincronización entre dispositivos, la imagen puede quedar ahí o llegar a tus otros equipos. Para evitarlo, activa **Excluir del historial del portapapeles** en el menú de la bandeja. Se aplica desde la siguiente copia; las anteriores siguen en el historial hasta que las borres. Otros gestores de portapapeles pueden no respetarlo.
 - **Archivos:** además de tus capturas, solo escribe `hdr-snip.ini` (ajustes), `hdr-snip.log` y sus accesos directos. El registro no contiene teclas, títulos de ventanas ni imágenes.
 
 ## Límites
