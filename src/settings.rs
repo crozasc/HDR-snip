@@ -8,8 +8,7 @@ use windows::core::{Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{HANDLE, HWND};
 use windows::Win32::Globalization::GetUserDefaultUILanguage;
 use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile,
-    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, STGM_READ,
+    CoCreateInstance, CoTaskMemFree, IPersistFile, CLSCTX_INPROC_SERVER, STGM_READ,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyNameTextW, GetKeyboardLayoutList, MapVirtualKeyExW, MapVirtualKeyW, ToUnicodeEx, HKL,
@@ -193,7 +192,8 @@ impl Config {
                         }
                     }
                 }
-                "carpeta" if !v.is_empty() => c.folder = Some(PathBuf::from(v)),
+                // U+FFFD: el archivo no estaba en UTF-8 y la ruta no se puede recuperar.
+                "carpeta" if !v.is_empty() && !v.contains('\u{fffd}') => c.folder = Some(PathBuf::from(v)),
                 "idioma" => {
                     c.lang = match v {
                         "es" => Some(0),
@@ -254,7 +254,9 @@ pub fn load() -> bool {
     let text = [portable_ini(), appdata_ini()]
         .into_iter()
         .flatten()
-        .find_map(|p| std::fs::read_to_string(p).ok());
+        .find_map(|p| std::fs::read(p).ok())
+        // Guardado a mano en otra codificación no debe parecer que no hay ajustes.
+        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
     let first_run = text.is_none();
     let cfg = Config::parse(&text.unwrap_or_default());
     let lang = cfg.lang.unwrap_or_else(|| {
@@ -303,10 +305,14 @@ pub fn set_hotkey(hk: Hotkey) -> Result<(), String> {
     save()
 }
 
+pub fn pictures_dir() -> Option<PathBuf> {
+    known_folder(&FOLDERID_Pictures)
+}
+
 /// Carpeta elegida por el usuario o, si no hay, `Imágenes\Screenshots`.
 pub fn captures_dir() -> Option<PathBuf> {
     let chosen = CONFIG.lock().unwrap().folder.clone();
-    chosen.or_else(|| Some(known_folder(&FOLDERID_Pictures)?.join("Screenshots")))
+    chosen.or_else(|| Some(pictures_dir()?.join("Screenshots")))
 }
 
 pub fn set_captures_dir(dir: PathBuf) -> Result<(), String> {
@@ -314,24 +320,7 @@ pub fn set_captures_dir(dir: PathBuf) -> Result<(), String> {
     save()
 }
 
-struct ComSta(bool);
-
-impl ComSta {
-    fn enter() -> Self {
-        ComSta(unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok())
-    }
-}
-
-impl Drop for ComSta {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { CoUninitialize() };
-        }
-    }
-}
-
 pub fn pick_folder(owner: HWND) -> Option<PathBuf> {
-    let _com = ComSta::enter();
     unsafe {
         let dlg: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER).ok()?;
@@ -382,7 +371,6 @@ impl Shortcut {
 }
 
 fn create_shortcut(link: &Path, target: &Path) -> windows::core::Result<()> {
-    let _com = ComSta::enter();
     unsafe {
         let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         sl.SetPath(&HSTRING::from(target.as_os_str()))?;
@@ -396,15 +384,13 @@ fn create_shortcut(link: &Path, target: &Path) -> windows::core::Result<()> {
 }
 
 fn shortcut_target(link: &Path) -> windows::core::Result<PathBuf> {
-    let _com = ComSta::enter();
     unsafe {
         let sl: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
         let file: IPersistFile = sl.cast()?;
         file.Load(&HSTRING::from(link.as_os_str()), STGM_READ)?;
         let mut buf = [0u16; 1024];
         sl.GetPath(&mut buf, std::ptr::null_mut(), SLGP_RAWPATH.0 as u32)?;
-        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Ok(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+        Ok(PathBuf::from(crate::from_wide(&buf)))
     }
 }
 
@@ -424,6 +410,7 @@ pub fn repair_shortcuts() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::System::Com::CoIncrementMTAUsage;
 
     fn hk(vk: u16, mods: u8, ext: bool) -> Hotkey {
         Hotkey { vk, mods, ext }
@@ -439,7 +426,7 @@ mod tests {
         assert_eq!(Config::parse(&c.to_text()), c);
         assert_eq!(Config::parse(&Config::new().to_text()), Config::new());
         // "65,0,0" es la A sola: no se acepta porque impediría escribir.
-        for bad in ["", "tecla=", "tecla=999,0,0", "tecla=65,0,0", "tecla=a,b", "xx"] {
+        for bad in ["", "tecla=", "tecla=999,0,0", "tecla=65,0,0", "tecla=a,b", "xx", "carpeta=D:\\Im\u{fffd}genes"] {
             assert_eq!(Config::parse(bad), Config::new(), "{bad}");
         }
     }
@@ -474,6 +461,7 @@ mod tests {
 
     #[test]
     fn shortcut_is_written() {
+        unsafe { CoIncrementMTAUsage() }.unwrap();
         let link = std::env::temp_dir().join(format!("hdr-snip-{}.lnk", std::process::id()));
         let exe = std::env::current_exe().unwrap();
         create_shortcut(&link, &exe).expect("shortcut");

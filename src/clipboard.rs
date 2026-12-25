@@ -3,8 +3,8 @@ use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::ptr::copy_nonoverlapping;
 
-use windows::core::{PCWSTR, PWSTR};
-use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, RECT, SYSTEMTIME};
+use windows::core::{w, HSTRING, PCWSTR, PWSTR};
+use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, RECT, SYSTEMTIME};
 use windows::Win32::Graphics::Gdi::{BITMAPINFOHEADER, BI_RGB};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
@@ -12,10 +12,11 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
 use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Controls::Dialogs::{
-    GetSaveFileNameW, OFN_EXPLORER, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    GetSaveFileNameW, OFN_EXPLORER, OFN_NOCHANGEDIR, OFN_OVERWRITEPROMPT, OFN_PATHMUSTEXIST, OPENFILENAMEW,
 };
 
 use crate::capture::CapturedScreen;
+use crate::from_wide;
 use crate::settings::{self, tr};
 
 const CF_DIB: u32 = 8;
@@ -23,23 +24,26 @@ const CF_DIB: u32 = 8;
 struct GlobalBuf(HGLOBAL);
 
 impl GlobalBuf {
-    fn alloc(size: usize) -> Result<Self, String> {
+    /// Reserva `size` bytes y se los pasa a `fill` para que los escriba.
+    fn new(size: usize, fill: impl FnOnce(*mut u8)) -> Result<Self, String> {
         let mem = unsafe { GlobalAlloc(GMEM_MOVEABLE, size) }
-            .map_err(|_| "No se pudo reservar memoria para el portapapeles".to_string())?;
-        Ok(Self(mem))
-    }
-
-    fn from_bytes(data: &[u8]) -> Result<Self, String> {
-        let buf = Self::alloc(data.len())?;
+            .map_err(|_| "No se pudo reservar memoria para el portapapeles")?;
+        let buf = Self(mem);
         unsafe {
             let ptr = GlobalLock(buf.0).cast::<u8>();
             if ptr.is_null() {
                 return Err("No se pudo bloquear la memoria del portapapeles".into());
             }
-            copy_nonoverlapping(data.as_ptr(), ptr, data.len());
+            fill(ptr);
             let _ = GlobalUnlock(buf.0);
         }
         Ok(buf)
+    }
+
+    fn from_bytes(data: &[u8]) -> Result<Self, String> {
+        Self::new(data.len(), |ptr| unsafe {
+            copy_nonoverlapping(data.as_ptr(), ptr, data.len())
+        })
     }
 
     fn from_crop_dib(screen: &CapturedScreen, rect: RECT) -> Result<Self, String> {
@@ -57,30 +61,18 @@ impl GlobalBuf {
             ..Default::default()
         };
         let hdr_size = std::mem::size_of::<BITMAPINFOHEADER>();
-        let buf = Self::alloc(hdr_size + image_len)?;
-
         let pixels = screen.bgra.pixels();
         let stride = (screen.width as usize) * 4;
         let left_off = (x0 as usize) * 4;
 
-        unsafe {
-            let ptr = GlobalLock(buf.0).cast::<u8>();
-            if ptr.is_null() {
-                return Err("No se pudo bloquear la memoria del portapapeles".into());
-            }
+        Self::new(hdr_size + image_len, |ptr| unsafe {
             std::ptr::write_unaligned(ptr.cast::<BITMAPINFOHEADER>(), hdr);
             let px_dst = ptr.add(hdr_size);
             for (dst_row, src_y) in (y0 as usize..(y0 + ch) as usize).rev().enumerate() {
-                let src_off = src_y * stride + left_off;
-                copy_nonoverlapping(
-                    pixels.as_ptr().add(src_off),
-                    px_dst.add(dst_row * row_bytes),
-                    row_bytes,
-                );
+                let src = &pixels[src_y * stride + left_off..][..row_bytes];
+                copy_nonoverlapping(src.as_ptr(), px_dst.add(dst_row * row_bytes), row_bytes);
             }
-            let _ = GlobalUnlock(buf.0);
-        }
-        Ok(buf)
+        })
     }
 
     fn publish(mut self, format: u32) -> Result<(), String> {
@@ -104,7 +96,7 @@ impl Drop for GlobalBuf {
     }
 }
 
-pub fn write_bgra_png(
+fn write_bgra_png(
     bgra: &[u8],
     frame_width: u32,
     crop: (u32, u32, u32, u32),
@@ -179,10 +171,12 @@ pub fn copy_crop_to_clipboard(screen: &CapturedScreen, rect: RECT) -> Result<(),
     let png_buf = GlobalBuf::from_bytes(&png_bytes)?;
     drop(png_bytes);
 
+    // Sin ventana dueña, Windows no garantiza que `SetClipboardData` funcione.
+    let owner = crate::main_hwnd();
     unsafe {
         // Otro programa puede tenerlo abierto un instante: se reintenta unos 300 ms.
         let mut tries = 0;
-        while OpenClipboard(HWND::default()).is_err() {
+        while OpenClipboard(owner).is_err() {
             tries += 1;
             if tries == 10 {
                 return Err("No se pudo abrir el portapapeles de Windows".into());
@@ -192,8 +186,7 @@ pub fn copy_crop_to_clipboard(screen: &CapturedScreen, rect: RECT) -> Result<(),
         let _ = EmptyClipboard();
         let dib_res = dib_buf.publish(CF_DIB);
 
-        let fmt_name: Vec<u16> = "PNG\0".encode_utf16().collect();
-        let cf_png = RegisterClipboardFormatW(PCWSTR(fmt_name.as_ptr()));
+        let cf_png = RegisterClipboardFormatW(w!("PNG"));
         if cf_png != 0 {
             let _ = png_buf.publish(cf_png);
         }
@@ -203,15 +196,20 @@ pub fn copy_crop_to_clipboard(screen: &CapturedScreen, rect: RECT) -> Result<(),
     }
 }
 
+/// Nombre de archivo, sin extensión, para una captura hecha en ese momento.
+fn capture_name(st: &SYSTEMTIME) -> String {
+    format!(
+        "{}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
+        tr("Captura", "Screenshot"),
+        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
+    )
+}
+
 /// Crea `<base>\AAAA-MM-DD` y devuelve un nombre libre dentro, sin pisar capturas anteriores.
 fn daily_path_in(base: &Path, st: &SYSTEMTIME) -> Result<PathBuf, String> {
     let dir = base.join(format!("{:04}-{:02}-{:02}", st.wYear, st.wMonth, st.wDay));
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let stem = format!(
-        "{}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}",
-        tr("Captura", "Screenshot"),
-        st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
-    );
+    let stem = capture_name(st);
     let mut path = dir.join(format!("{stem}.png"));
     let mut n = 2;
     while path.exists() {
@@ -229,68 +227,32 @@ pub fn save_crop_to_daily_folder(screen: &CapturedScreen, rect: RECT) -> Result<
     Ok(path)
 }
 
-pub fn prompt_save_png_dialog(owner: HWND) -> Option<PathBuf> {
-    let default_name = unsafe {
-        let st: SYSTEMTIME = GetLocalTime();
-        format!(
-            "{}_{:04}-{:02}-{:02}_{:02}-{:02}-{:02}.png",
-            tr("Captura", "Screenshot"),
-            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond
-        )
-    };
-
-    let mut file_buf = vec![0u16; 1024];
+pub fn prompt_save_png_dialog() -> Option<PathBuf> {
+    let mut file_buf = [0u16; 1024];
+    let default_name = capture_name(&unsafe { GetLocalTime() }) + ".png";
     for (dst, src) in file_buf.iter_mut().zip(default_name.encode_utf16()) {
         *dst = src;
     }
-
-    let filter: Vec<u16> = tr(
-        "Imagen PNG (*.png)\0*.png\0Todos los archivos (*.*)\0*.*\0\0",
-        "PNG image (*.png)\0*.png\0All files (*.*)\0*.*\0\0",
-    )
-        .encode_utf16()
-        .collect();
-    let def_ext: Vec<u16> = "png\0".encode_utf16().collect();
-
-    let init_dir: Option<Vec<u16>> = std::env::var_os("USERPROFILE").map(|p| {
-        let mut pb = PathBuf::from(p);
-        pb.push("Pictures");
-        let screenshots = pb.join("Screenshots");
-        if screenshots.is_dir() {
-            pb = screenshots;
-        }
-        let s = pb.to_string_lossy();
-        let mut v: Vec<u16> = s.encode_utf16().collect();
-        v.push(0);
-        v
-    });
+    let filter = HSTRING::from(tr(
+        "Imagen PNG (*.png)\0*.png\0Todos los archivos (*.*)\0*.*\0",
+        "PNG image (*.png)\0*.png\0All files (*.*)\0*.*\0",
+    ));
+    let init_dir = HSTRING::from(settings::pictures_dir().unwrap_or_default().as_os_str());
 
     let mut ofn = OPENFILENAMEW {
         lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-        hwndOwner: owner,
         lpstrFilter: PCWSTR(filter.as_ptr()),
         nFilterIndex: 1,
         lpstrFile: PWSTR(file_buf.as_mut_ptr()),
         nMaxFile: file_buf.len() as u32,
-        lpstrInitialDir: init_dir
-            .as_ref()
-            .map(|v| PCWSTR(v.as_ptr()))
-            .unwrap_or(PCWSTR::null()),
-        lpstrDefExt: PCWSTR(def_ext.as_ptr()),
-        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT,
+        lpstrInitialDir: PCWSTR(init_dir.as_ptr()),
+        lpstrDefExt: w!("png"),
+        Flags: OFN_EXPLORER | OFN_PATHMUSTEXIST | OFN_OVERWRITEPROMPT | OFN_NOCHANGEDIR,
         ..Default::default()
     };
-
-    unsafe {
-        if GetSaveFileNameW(&mut ofn).as_bool() {
-            let len = file_buf
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(file_buf.len());
-            return Some(PathBuf::from(String::from_utf16_lossy(&file_buf[..len])));
-        }
-    }
-    None
+    unsafe { GetSaveFileNameW(&mut ofn) }
+        .as_bool()
+        .then(|| PathBuf::from(from_wide(&file_buf)))
 }
 
 #[cfg(test)]

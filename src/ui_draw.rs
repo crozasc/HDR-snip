@@ -92,6 +92,22 @@ impl<'a> Canvas<'a> {
         out + inside - r
     }
 
+    /// Pinta con `col` la zona indicada (recortada al lienzo). `coverage` recibe el centro de cada
+    /// píxel y devuelve cuánto lo cubre la figura.
+    #[inline(always)]
+    fn shade(&mut self, area: [f32; 4], col: Rgba, coverage: impl Fn(f32, f32) -> f32) {
+        let x0 = (area[0].floor() as i32).max(0);
+        let y0 = (area[1].floor() as i32).max(0);
+        let x1 = (area[2].ceil() as i32).min(self.width - 1);
+        let y1 = (area[3].ceil() as i32).min(self.height - 1);
+        self.mark(x0, y0, x1, y1);
+        for py in y0..=y1 {
+            for px in x0..=x1 {
+                self.blend_px(px, py, col, coverage(px as f32 + 0.5, py as f32 + 0.5));
+            }
+        }
+    }
+
     pub fn draw_soft_shadow(
         &mut self,
         x: f32,
@@ -106,63 +122,28 @@ impl<'a> Canvas<'a> {
         if w <= 0.0 || h <= 0.0 || blur <= 0.5 {
             return;
         }
-        let cx = x + w * 0.5;
-        let cy = y + offset_y + h * 0.5;
-        let hw = w * 0.5;
-        let hh = h * 0.5;
-
-        let x0 = ((x - blur).floor() as i32).max(0);
-        let y0 = ((y + offset_y - blur).floor() as i32).max(0);
-        let x1 = ((x + w + blur).ceil() as i32).min(self.width - 1);
-        let y1 = ((y + offset_y + h + blur).ceil() as i32).min(self.height - 1);
-
+        let y = y + offset_y;
+        let (hw, hh) = (w * 0.5, h * 0.5);
+        let (cx, cy) = (x + hw, y + hh);
         let inv_blur = 1.0 / blur;
-        let black = Rgba::rgb(0, 0, 0);
-
-        self.mark(x0, y0, x1, y1);
-        for py in y0..=y1 {
-            let fy = py as f32 + 0.5;
-            for px in x0..=x1 {
-                let fx = px as f32 + 0.5;
-                let sd = Self::sd_round_rect(fx, fy, cx, cy, hw, hh, r);
-                if sd >= blur {
-                    continue;
-                }
-                let t = (1.0 - sd.max(0.0) * inv_blur).clamp(0.0, 1.0);
-
-                let falloff = t * t * (3.0 - 2.0 * t);
-                let cov = max_alpha * falloff * falloff;
-                self.blend_px(px, py, black, cov);
-            }
-        }
+        let area = [x - blur, y - blur, x + w + blur, y + h + blur];
+        self.shade(area, Rgba::rgb(0, 0, 0), |fx, fy| {
+            let sd = Self::sd_round_rect(fx, fy, cx, cy, hw, hh, r);
+            let t = (1.0 - sd.max(0.0) * inv_blur).clamp(0.0, 1.0);
+            let falloff = t * t * (3.0 - 2.0 * t);
+            max_alpha * falloff * falloff
+        });
     }
 
     pub fn fill_round_rect(&mut self, x: f32, y: f32, w: f32, h: f32, r: f32, col: Rgba) {
-        if w <= 0.0 || h <= 0.0 || col.a == 0 {
+        if w <= 0.0 || h <= 0.0 {
             return;
         }
-        let cx = x + w * 0.5;
-        let cy = y + h * 0.5;
-        let hw = w * 0.5;
-        let hh = h * 0.5;
-
-        let x0 = ((x - 1.0).floor() as i32).max(0);
-        let y0 = ((y - 1.0).floor() as i32).max(0);
-        let x1 = ((x + w + 1.0).ceil() as i32).min(self.width - 1);
-        let y1 = ((y + h + 1.0).ceil() as i32).min(self.height - 1);
-
-        self.mark(x0, y0, x1, y1);
-        for py in y0..=y1 {
-            let fy = py as f32 + 0.5;
-            for px in x0..=x1 {
-                let fx = px as f32 + 0.5;
-                let sd = Self::sd_round_rect(fx, fy, cx, cy, hw, hh, r);
-                let cov = (0.5 - sd).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend_px(px, py, col, cov);
-                }
-            }
-        }
+        let (hw, hh) = (w * 0.5, h * 0.5);
+        let (cx, cy) = (x + hw, y + hh);
+        self.shade([x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0], col, |fx, fy| {
+            0.5 - Self::sd_round_rect(fx, fy, cx, cy, hw, hh, r)
+        });
     }
 
     pub fn stroke_round_rect(
@@ -175,53 +156,24 @@ impl<'a> Canvas<'a> {
         thickness: f32,
         col: Rgba,
     ) {
-        if w <= 0.0 || h <= 0.0 || thickness <= 0.0 || col.a == 0 {
+        if w <= 0.0 || h <= 0.0 {
             return;
         }
         let half_t = thickness * 0.5;
-        let cx = x + w * 0.5;
-        let cy = y + h * 0.5;
+        let (cx, cy) = (x + w * 0.5, y + h * 0.5);
         let hw = (w * 0.5 - half_t).max(0.0);
         let hh = (h * 0.5 - half_t).max(0.0);
         let ir = (r - half_t).max(0.0);
-
-        let x0 = ((x - 1.0).floor() as i32).max(0);
-        let y0 = ((y - 1.0).floor() as i32).max(0);
-        let x1 = ((x + w + 1.0).ceil() as i32).min(self.width - 1);
-        let y1 = ((y + h + 1.0).ceil() as i32).min(self.height - 1);
-
-        self.mark(x0, y0, x1, y1);
-        for py in y0..=y1 {
-            let fy = py as f32 + 0.5;
-            for px in x0..=x1 {
-                let fx = px as f32 + 0.5;
-                let sd = Self::sd_round_rect(fx, fy, cx, cy, hw, hh, ir);
-                let cov = (0.5 + half_t - sd.abs()).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend_px(px, py, col, cov);
-                }
-            }
-        }
+        self.shade([x - 1.0, y - 1.0, x + w + 1.0, y + h + 1.0], col, |fx, fy| {
+            0.5 + half_t - Self::sd_round_rect(fx, fy, cx, cy, hw, hh, ir).abs()
+        });
     }
 
     pub fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, col: Rgba) {
-        let x0 = ((cx - radius - 1.0).floor() as i32).max(0);
-        let y0 = ((cy - radius - 1.0).floor() as i32).max(0);
-        let x1 = ((cx + radius + 1.0).ceil() as i32).min(self.width - 1);
-        let y1 = ((cy + radius + 1.0).ceil() as i32).min(self.height - 1);
-
-        self.mark(x0, y0, x1, y1);
-        for py in y0..=y1 {
-            let dy = py as f32 + 0.5 - cy;
-            for px in x0..=x1 {
-                let dx = px as f32 + 0.5 - cx;
-                let sd = dx.hypot(dy) - radius;
-                let cov = (0.5 - sd).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend_px(px, py, col, cov);
-                }
-            }
-        }
+        let reach = radius + 1.0;
+        self.shade([cx - reach, cy - reach, cx + reach, cy + reach], col, |fx, fy| {
+            0.5 - ((fx - cx).hypot(fy - cy) - radius)
+        });
     }
 
     pub fn fill_rect_i32(&mut self, x: i32, y: i32, w: i32, h: i32, col: Rgba) {
@@ -243,39 +195,13 @@ impl<'a> Canvas<'a> {
     pub fn draw_line_aa(&mut self, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, col: Rgba) {
         let half_t = thickness * 0.5;
         let pad = half_t + 1.5;
-        let min_x = (x0.min(x1) - pad).floor() as i32;
-        let min_y = (y0.min(y1) - pad).floor() as i32;
-        let max_x = (x0.max(x1) + pad).ceil() as i32;
-        let max_y = (y0.max(y1) + pad).ceil() as i32;
-
-        let bx0 = min_x.max(0);
-        let by0 = min_y.max(0);
-        let bx1 = max_x.min(self.width - 1);
-        let by1 = max_y.min(self.height - 1);
-
-        let vx = x1 - x0;
-        let vy = y1 - y0;
-        let len_sq = vx * vx + vy * vy;
-
-        self.mark(bx0, by0, bx1, by1);
-        for py in by0..=by1 {
-            let fy = py as f32 + 0.5;
-            for px in bx0..=bx1 {
-                let fx = px as f32 + 0.5;
-                let d = if len_sq < 1e-6 {
-                    (fx - x0).hypot(fy - y0)
-                } else {
-                    let t = (((fx - x0) * vx + (fy - y0) * vy) / len_sq).clamp(0.0, 1.0);
-                    let proj_x = x0 + t * vx;
-                    let proj_y = y0 + t * vy;
-                    (fx - proj_x).hypot(fy - proj_y)
-                };
-                let cov = (0.5 + half_t - d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    self.blend_px(px, py, col, cov);
-                }
-            }
-        }
+        let (vx, vy) = (x1 - x0, y1 - y0);
+        let len_sq = (vx * vx + vy * vy).max(1e-6);
+        let area = [x0.min(x1) - pad, y0.min(y1) - pad, x0.max(x1) + pad, y0.max(y1) + pad];
+        self.shade(area, col, |fx, fy| {
+            let t = (((fx - x0) * vx + (fy - y0) * vy) / len_sq).clamp(0.0, 1.0);
+            0.5 + half_t - (fx - (x0 + t * vx)).hypot(fy - (y0 + t * vy))
+        });
     }
 
     pub fn draw_icon_copy(&mut self, cx: f32, cy: f32, s: f32, col: Rgba) {
@@ -305,30 +231,11 @@ impl<'a> Canvas<'a> {
         self.draw_line_aa(cx - 3.0 * s, cy - 1.3 * s, cx, cy + 1.8 * s, t, col);
         self.draw_line_aa(cx + 3.0 * s, cy - 1.3 * s, cx, cy + 1.8 * s, t, col);
 
-        self.draw_line_aa(
-            cx - 5.4 * s,
-            cy + 2.4 * s,
-            cx - 5.4 * s,
-            cy + 5.2 * s,
-            t,
-            col,
-        );
-        self.draw_line_aa(
-            cx - 5.4 * s,
-            cy + 5.2 * s,
-            cx + 5.4 * s,
-            cy + 5.2 * s,
-            t,
-            col,
-        );
-        self.draw_line_aa(
-            cx + 5.4 * s,
-            cy + 5.2 * s,
-            cx + 5.4 * s,
-            cy + 2.4 * s,
-            t,
-            col,
-        );
+        let (l, r) = (cx - 5.4 * s, cx + 5.4 * s);
+        let (top, base) = (cy + 2.4 * s, cy + 5.2 * s);
+        self.draw_line_aa(l, top, l, base, t, col);
+        self.draw_line_aa(l, base, r, base, t, col);
+        self.draw_line_aa(r, base, r, top, t, col);
     }
 
     pub fn draw_icon_fullscreen(&mut self, cx: f32, cy: f32, s: f32, col: Rgba) {
@@ -418,19 +325,9 @@ impl<'a> Canvas<'a> {
         let halo = Rgba::new(0, 0, 0, 190);
         let white = Rgba::rgb(255, 255, 255);
 
-        let hx = if dx > 0 {
-            corner_x
-        } else {
-            corner_x - leg + thick
-        };
-        let hy = if dy > 0 { corner_y } else { corner_y };
-
-        let vx = if dx > 0 { corner_x } else { corner_x };
-        let vy = if dy > 0 {
-            corner_y
-        } else {
-            corner_y - leg + thick
-        };
+        let back = |at: i32, dir: i32| if dir > 0 { at } else { at - leg + thick };
+        let (hx, hy) = (back(corner_x, dx), corner_y);
+        let (vx, vy) = (corner_x, back(corner_y, dy));
 
         self.fill_rect_i32(hx - 1, hy - 1, leg + 2, thick + 2, halo);
         self.fill_rect_i32(vx - 1, vy - 1, thick + 2, leg + 2, halo);

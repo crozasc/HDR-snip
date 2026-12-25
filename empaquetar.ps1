@@ -13,6 +13,8 @@ $version = [regex]::Match((Get-Content Cargo.toml -Raw), '(?m)^version = "(.+?)"
 
 $out = Join-Path $PSScriptRoot 'target\publicar'
 $dir = Join-Path $out 'HDR-Snip'
+# Si se abrió el programa desde aquí, sus ajustes y su registro no deben acabar en el zip.
+if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
 New-Item -ItemType Directory -Force $dir | Out-Null
 Copy-Item target\release\hdr-snip.exe $dir
 Copy-Item README.md (Join-Path $dir 'LEEME.md')

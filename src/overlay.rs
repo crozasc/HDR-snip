@@ -1,9 +1,7 @@
-use std::cell::RefCell;
-use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::{
     COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
 };
@@ -11,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject, DrawTextW,
     EndPaint, GdiFlush, GetDC, GetTextExtentPoint32W, InvalidateRect, ReleaseDC, SelectObject,
     SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_MODERN, FF_SWISS, FIXED_PITCH,
+    DEFAULT_PITCH, DT_CENTER, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DRAW_TEXT_FORMAT, FF_MODERN, FF_SWISS, FIXED_PITCH,
     FW_MEDIUM, FW_SEMIBOLD, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
     SRCCOPY, TRANSPARENT,
 };
@@ -33,7 +31,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::capture::CapturedScreen;
 use crate::clipboard::{
-    copy_crop_to_clipboard, prompt_save_png_dialog, save_crop_png, save_crop_to_daily_folder, write_bgra_png,
+    copy_crop_to_clipboard, prompt_save_png_dialog, save_crop_png, save_crop_to_daily_folder,
 };
 use crate::dib::Dib;
 use crate::diag::log;
@@ -165,27 +163,12 @@ impl OverlayState {
     }
 
     fn normalized_sel(&self) -> RECT {
+        let (s, w, h) = (self.sel, self.screen.width as i32, self.screen.height as i32);
         RECT {
-            left: self
-                .sel
-                .left
-                .min(self.sel.right)
-                .clamp(0, self.screen.width as i32),
-            top: self
-                .sel
-                .top
-                .min(self.sel.bottom)
-                .clamp(0, self.screen.height as i32),
-            right: self
-                .sel
-                .left
-                .max(self.sel.right)
-                .clamp(0, self.screen.width as i32),
-            bottom: self
-                .sel
-                .top
-                .max(self.sel.bottom)
-                .clamp(0, self.screen.height as i32),
+            left: s.left.min(s.right).clamp(0, w),
+            top: s.top.min(s.bottom).clamp(0, h),
+            right: s.left.max(s.right).clamp(0, w),
+            bottom: s.top.max(s.bottom).clamp(0, h),
         }
     }
 
@@ -527,12 +510,11 @@ impl OverlayState {
     }
 
     fn hit_toolbar(&self, x: i32, y: i32) -> Option<ToolbarBtn> {
-        for b in &self.buttons {
-            if x >= b.rect.left && x <= b.rect.right && y >= b.rect.top && y <= b.rect.bottom {
-                return Some(b.kind);
-            }
-        }
-        None
+        let hit = |b: &&ButtonLayout| {
+            let r = b.rect;
+            (r.left..=r.right).contains(&x) && (r.top..=r.bottom).contains(&y)
+        };
+        self.buttons.iter().find(hit).map(|b| b.kind)
     }
 }
 
@@ -699,43 +681,7 @@ impl OverlayState {
                 bottom: py + pill_h,
             };
 
-            let pr_rad = 8.0 * s;
-            canvas.draw_soft_shadow(
-                pr.left as f32,
-                pr.top as f32,
-                pill_w as f32,
-                pill_h as f32,
-                pr_rad,
-                3.0 * s,
-                9.0 * s,
-                0.42,
-            );
-            canvas.stroke_round_rect(
-                pr.left as f32 - 1.0,
-                pr.top as f32 - 1.0,
-                pill_w as f32 + 2.0,
-                pill_h as f32 + 2.0,
-                pr_rad + 1.0,
-                1.0,
-                COL_OUTER_HALO,
-            );
-            canvas.fill_round_rect(
-                pr.left as f32,
-                pr.top as f32,
-                pill_w as f32,
-                pill_h as f32,
-                pr_rad,
-                COL_SURFACE,
-            );
-            canvas.stroke_round_rect(
-                pr.left as f32,
-                pr.top as f32,
-                pill_w as f32,
-                pill_h as f32,
-                pr_rad,
-                1.0,
-                COL_SURFACE_BORDER,
-            );
+            draw_panel(&mut canvas, pr, 8.0 * s, (3.0 * s, 9.0 * s, 0.42));
 
             if hdr {
                 let dot_cx = (pr.left + pad_x + dim_w + self.px(8.0)) as f32;
@@ -764,39 +710,7 @@ impl OverlayState {
             }
             let hl = compute_hint_layout(self, mem_dc);
             let hr = hl.bar;
-            let hw = (hr.right - hr.left) as f32;
-            let hh = (hr.bottom - hr.top) as f32;
-            let rad = 11.0 * s;
-
-            canvas.draw_soft_shadow(
-                hr.left as f32,
-                hr.top as f32,
-                hw,
-                hh,
-                rad,
-                5.0 * s,
-                14.0 * s,
-                0.45,
-            );
-            canvas.stroke_round_rect(
-                hr.left as f32 - 1.0,
-                hr.top as f32 - 1.0,
-                hw + 2.0,
-                hh + 2.0,
-                rad + 1.0,
-                1.0,
-                COL_OUTER_HALO,
-            );
-            canvas.fill_round_rect(hr.left as f32, hr.top as f32, hw, hh, rad, COL_SURFACE);
-            canvas.stroke_round_rect(
-                hr.left as f32,
-                hr.top as f32,
-                hw,
-                hh,
-                rad,
-                1.0,
-                COL_SURFACE_BORDER,
-            );
+            draw_panel(&mut canvas, hr, 11.0 * s, (5.0 * s, 14.0 * s, 0.45));
 
             let div_h = self.px(14.0);
             let div_y = hr.top + (hr.bottom - hr.top - div_h) / 2;
@@ -808,72 +722,19 @@ impl OverlayState {
                 (ToolbarBtn::Cancel, hl.btn_esc, COL_CANCEL_HOVER_BG, COL_CANCEL_HOVER_BD),
             ] {
                 if self.hover_btn == Some(kind) {
-                    let (x, y) = (r.left as f32, r.top as f32);
-                    let (bw, bh) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
-                    canvas.fill_round_rect(x, y, bw, bh, 7.0 * s, bg);
-                    canvas.stroke_round_rect(x, y, bw, bh, 7.0 * s, 1.0, bd);
+                    draw_box(&mut canvas, r, 7.0 * s, bg, bd);
                 }
             }
 
             for kr in [hl.kbd_f, hl.kbd_esc] {
-                let kw = (kr.right - kr.left) as f32;
-                let kh = (kr.bottom - kr.top) as f32;
-                canvas.fill_round_rect(
-                    kr.left as f32,
-                    kr.top as f32,
-                    kw,
-                    kh,
-                    4.5 * s,
-                    COL_SEC_KBD_BG,
-                );
-                canvas.stroke_round_rect(
-                    kr.left as f32,
-                    kr.top as f32,
-                    kw,
-                    kh,
-                    4.5 * s,
-                    1.0,
-                    COL_SEC_KBD_BD,
-                );
+                draw_box(&mut canvas, kr, 4.5 * s, COL_SEC_KBD_BG, COL_SEC_KBD_BD);
             }
             hint_info = Some(hl);
         }
 
         if !self.buttons.is_empty() {
             let br = self.bar_rect;
-            let bw = (br.right - br.left) as f32;
-            let bh = (br.bottom - br.top) as f32;
-            let bar_rad = 12.0 * s;
-
-            canvas.draw_soft_shadow(
-                br.left as f32,
-                br.top as f32,
-                bw,
-                bh,
-                bar_rad,
-                6.0 * s,
-                15.0 * s,
-                0.50,
-            );
-            canvas.stroke_round_rect(
-                br.left as f32 - 1.0,
-                br.top as f32 - 1.0,
-                bw + 2.0,
-                bh + 2.0,
-                bar_rad + 1.0,
-                1.0,
-                COL_OUTER_HALO,
-            );
-            canvas.fill_round_rect(br.left as f32, br.top as f32, bw, bh, bar_rad, COL_SURFACE);
-            canvas.stroke_round_rect(
-                br.left as f32,
-                br.top as f32,
-                bw,
-                bh,
-                bar_rad,
-                1.0,
-                COL_SURFACE_BORDER,
-            );
+            draw_panel(&mut canvas, br, 12.0 * s, (6.0 * s, 15.0 * s, 0.50));
 
             let div_h = self.px(18.0);
             let div_y = br.top + (br.bottom - br.top - div_h) / 2;
@@ -884,32 +745,18 @@ impl OverlayState {
 
             for b in &self.buttons {
                 let hovered = self.hover_btn == Some(b.kind);
-                let rx = b.rect.left as f32;
-                let ry = b.rect.top as f32;
-                let rw = (b.rect.right - b.rect.left) as f32;
-                let rh = (b.rect.bottom - b.rect.top) as f32;
-
-                match (b.kind, hovered) {
-                    (ToolbarBtn::Copy, true) => {
-                        canvas.fill_round_rect(rx, ry, rw, rh, btn_rad, COL_PRIMARY_HOVER);
-                        canvas.stroke_round_rect(rx, ry, rw, rh, btn_rad, 1.0, COL_PRIMARY_RIM_HOVER);
-                    }
-                    (ToolbarBtn::Copy, false) => {
-                        canvas.fill_round_rect(rx, ry, rw, rh, btn_rad, COL_PRIMARY);
-                        canvas.stroke_round_rect(rx, ry, rw, rh, btn_rad, 1.0, COL_PRIMARY_RIM);
-                    }
-                    (ToolbarBtn::Cancel, true) => {
-                        canvas.fill_round_rect(rx, ry, rw, rh, btn_rad, COL_CANCEL_HOVER_BG);
-                        canvas.stroke_round_rect(rx, ry, rw, rh, btn_rad, 1.0, COL_CANCEL_HOVER_BD);
-                    }
-                    (_, true) => {
-                        canvas.fill_round_rect(rx, ry, rw, rh, btn_rad, COL_SEC_HOVER_BG);
-                        canvas.stroke_round_rect(rx, ry, rw, rh, btn_rad, 1.0, COL_SEC_HOVER_BD);
-                    }
-                    _ => {}
+                let colors = match (b.kind, hovered) {
+                    (ToolbarBtn::Copy, true) => Some((COL_PRIMARY_HOVER, COL_PRIMARY_RIM_HOVER)),
+                    (ToolbarBtn::Copy, false) => Some((COL_PRIMARY, COL_PRIMARY_RIM)),
+                    (ToolbarBtn::Cancel, true) => Some((COL_CANCEL_HOVER_BG, COL_CANCEL_HOVER_BD)),
+                    (_, true) => Some((COL_SEC_HOVER_BG, COL_SEC_HOVER_BD)),
+                    _ => None,
+                };
+                if let Some((fill, border)) = colors {
+                    draw_box(&mut canvas, b.rect, btn_rad, fill, border);
                 }
 
-                let icon_cy = ry + rh * 0.5;
+                let icon_cy = (b.rect.top + b.rect.bottom) as f32 * 0.5;
                 match b.kind {
                     ToolbarBtn::Copy => {
                         canvas.draw_icon_copy(b.icon_cx, icon_cy, s, COL_ICON_WHITE)
@@ -929,8 +776,6 @@ impl OverlayState {
                 }
 
                 let kr = b.keycap_rect;
-                let kw = (kr.right - kr.left) as f32;
-                let kh = (kr.bottom - kr.top) as f32;
                 let (kbg, kbd) = match (b.kind, hovered) {
                     (ToolbarBtn::Copy, _) => (COL_PRIMARY_KBD_BG, COL_PRIMARY_KBD_BD),
                     (ToolbarBtn::Cancel, true) => {
@@ -938,10 +783,10 @@ impl OverlayState {
                     }
                     _ => (COL_SEC_KBD_BG, COL_SEC_KBD_BD),
                 };
-                canvas.fill_round_rect(kr.left as f32, kr.top as f32, kw, kh, kbd_rad, kbg);
-                canvas.stroke_round_rect(kr.left as f32, kr.top as f32, kw, kh, kbd_rad, 1.0, kbd);
+                draw_box(&mut canvas, kr, kbd_rad, kbg, kbd);
                 if b.kind == ToolbarBtn::Copy {
-                    let (cx, cy) = (kr.left as f32 + kw * 0.5, kr.top as f32 + kh * 0.5);
+                    let cx = (kr.left + kr.right) as f32 * 0.5;
+                    let cy = (kr.top + kr.bottom) as f32 * 0.5;
                     canvas.draw_icon_return(cx, cy, s, COL_ICON_WHITE);
                 }
             }
@@ -959,74 +804,39 @@ impl OverlayState {
                 let pad_x = self.px(10.0);
                 let old_f = SelectObject(mem_dc, self.font_mono);
                 SetTextColor(mem_dc, colorref(248, 250, 252));
-                let mut tr = RECT {
+                let area = RECT {
                     left: pr.left + pad_x,
                     top: pr.top,
                     right: pr.right,
                     bottom: pr.bottom,
                 };
-                draw_str(
-                    mem_dc,
-                    &dim_str,
-                    &mut tr,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                );
+                draw_str(mem_dc, &dim_str, area, DT_LEFT);
 
                 if hdr {
                     let dim_w = measure_text_w(mem_dc, self.font_mono, &dim_str);
                     SelectObject(mem_dc, self.font_ui_med);
                     SetTextColor(mem_dc, colorref(186, 200, 218));
-                    let mut hr_t = RECT {
+                    let area = RECT {
                         left: pr.left + pad_x + dim_w + self.px(16.0),
                         top: pr.top,
                         right: pr.right,
                         bottom: pr.bottom,
                     };
-                    draw_str(
-                        mem_dc,
-                        "HDR",
-                        &mut hr_t,
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                    );
+                    draw_str(mem_dc, "HDR", area, DT_LEFT);
                 }
                 SelectObject(mem_dc, old_f);
             } else if let Some(hl) = hint_info {
                 let old_f = SelectObject(mem_dc, self.font_ui_med);
                 SetTextColor(mem_dc, colorref(244, 246, 250));
-                let mut r1 = hl.txt_drag;
-                draw_str(
-                    mem_dc,
-                    tr("Arrastra, o pulsa una ventana", "Drag, or click a window"),
-                    &mut r1,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                );
+                draw_str(mem_dc, tr("Arrastra, o pulsa una ventana", "Drag, or click a window"), hl.txt_drag, DT_LEFT);
                 SetTextColor(mem_dc, colorref(203, 213, 225));
-                let mut r2 = hl.txt_full;
-                draw_str(
-                    mem_dc,
-                    tr("Pantalla completa", "Full screen"),
-                    &mut r2,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                );
-                let mut r3 = hl.txt_esc;
-                draw_str(
-                    mem_dc,
-                    tr("Salir", "Exit"),
-                    &mut r3,
-                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                );
+                draw_str(mem_dc, tr("Pantalla completa", "Full screen"), hl.txt_full, DT_LEFT);
+                draw_str(mem_dc, tr("Salir", "Exit"), hl.txt_esc, DT_LEFT);
 
                 SelectObject(mem_dc, self.font_keycap);
                 SetTextColor(mem_dc, colorref(226, 232, 240));
-                let mut kf = hl.kbd_f;
-                draw_str(mem_dc, "F", &mut kf, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-                let mut ke = hl.kbd_esc;
-                draw_str(
-                    mem_dc,
-                    "Esc",
-                    &mut ke,
-                    DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                );
+                draw_str(mem_dc, "F", hl.kbd_f, DT_CENTER);
+                draw_str(mem_dc, "Esc", hl.kbd_esc, DT_CENTER);
                 SelectObject(mem_dc, old_f);
             }
 
@@ -1042,18 +852,13 @@ impl OverlayState {
                             SelectObject(mem_dc, self.font_ui_med);
                             SetTextColor(mem_dc, colorref(236, 239, 244));
                         }
-                        let mut tr = RECT {
+                        let area = RECT {
                             left: b.text_x,
                             top: b.rect.top,
                             right: b.keycap_rect.left,
                             bottom: b.rect.bottom,
                         };
-                        draw_str(
-                            mem_dc,
-                            b.label,
-                            &mut tr,
-                            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                        );
+                        draw_str(mem_dc, b.label, area, DT_LEFT);
                     }
                     if !b.keycap.is_empty() {
                         SelectObject(mem_dc, self.font_keycap);
@@ -1069,13 +874,7 @@ impl OverlayState {
                             _ => colorref(203, 213, 225),
                         };
                         SetTextColor(mem_dc, col);
-                        let mut kr = b.keycap_rect;
-                        draw_str(
-                            mem_dc,
-                            b.keycap,
-                            &mut kr,
-                            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-                        );
+                        draw_str(mem_dc, b.keycap, b.keycap_rect, DT_CENTER);
                     }
                 }
                 SelectObject(mem_dc, old_f);
@@ -1225,15 +1024,11 @@ impl Drop for OverlayState {
     }
 }
 
-fn create_ui_font(face_name: &str, px_height: i32, weight: i32, monospace: bool) -> HFONT {
-    let wide: Vec<u16> = face_name.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut face = [0u16; 32];
-    let n = wide.len().min(32);
-    face[..n].copy_from_slice(&wide[..n]);
+fn create_ui_font(face: PCWSTR, px_height: i32, weight: i32, monospace: bool) -> HFONT {
     let pitch_family = if monospace {
-        (FIXED_PITCH.0 | FF_MODERN.0) as u32
+        FIXED_PITCH.0 | FF_MODERN.0
     } else {
-        (DEFAULT_PITCH.0 | FF_SWISS.0) as u32
+        DEFAULT_PITCH.0 | FF_SWISS.0
     };
     unsafe {
         CreateFontW(
@@ -1249,8 +1044,8 @@ fn create_ui_font(face_name: &str, px_height: i32, weight: i32, monospace: bool)
             OUT_DEFAULT_PRECIS.0 as u32,
             CLIP_DEFAULT_PRECIS.0 as u32,
             CLEARTYPE_QUALITY.0 as u32,
-            pitch_family,
-            PCWSTR(face.as_ptr()),
+            pitch_family as u32,
+            face,
         )
     }
 }
@@ -1269,24 +1064,37 @@ fn measure_text_w(dc: HDC, font: HFONT, text: &str) -> i32 {
     sz.cx
 }
 
-unsafe fn draw_str(
-    dc: HDC,
-    text: &str,
-    rect: &mut RECT,
-    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
-) {
+/// Escribe una línea centrada en vertical; `align` es `DT_LEFT` o `DT_CENTER`.
+unsafe fn draw_str(dc: HDC, text: &str, mut rect: RECT, align: DRAW_TEXT_FORMAT) {
     let mut wide: Vec<u16> = text.encode_utf16().collect();
-    DrawTextW(dc, &mut wide, rect, flags);
+    DrawTextW(dc, &mut wide, &mut rect, align | DT_VCENTER | DT_SINGLELINE);
+}
+
+/// Panel flotante: sombra (desplazamiento, difuminado y opacidad), halo, fondo y borde.
+fn draw_panel(canvas: &mut Canvas, r: RECT, rad: f32, (offset, blur, alpha): (f32, f32, f32)) {
+    let (x, y) = (r.left as f32, r.top as f32);
+    let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    canvas.draw_soft_shadow(x, y, w, h, rad, offset, blur, alpha);
+    canvas.stroke_round_rect(x - 1.0, y - 1.0, w + 2.0, h + 2.0, rad + 1.0, 1.0, COL_OUTER_HALO);
+    draw_box(canvas, r, rad, COL_SURFACE, COL_SURFACE_BORDER);
+}
+
+/// Recuadro redondeado con fondo y borde de un píxel.
+fn draw_box(canvas: &mut Canvas, r: RECT, rad: f32, fill: Rgba, border: Rgba) {
+    let (x, y) = (r.left as f32, r.top as f32);
+    let (w, h) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+    canvas.fill_round_rect(x, y, w, h, rad, fill);
+    canvas.stroke_round_rect(x, y, w, h, rad, 1.0, border);
 }
 
 impl OverlayState {
     fn create_fonts(&mut self) {
         let px = |size: f32| (size * self.scale).round() as i32;
         let (medium, semibold) = (FW_MEDIUM.0 as i32, FW_SEMIBOLD.0 as i32);
-        self.font_ui_bold = create_ui_font("Segoe UI", px(14.0), semibold, false);
-        self.font_ui_med = create_ui_font("Segoe UI", px(14.0), medium, false);
-        self.font_mono = create_ui_font("Consolas", px(13.0), semibold, true);
-        self.font_keycap = create_ui_font("Consolas", px(11.5), semibold, true);
+        self.font_ui_bold = create_ui_font(w!("Segoe UI"), px(14.0), semibold, false);
+        self.font_ui_med = create_ui_font(w!("Segoe UI"), px(14.0), medium, false);
+        self.font_mono = create_ui_font(w!("Consolas"), px(13.0), semibold, true);
+        self.font_keycap = create_ui_font(w!("Consolas"), px(11.5), semibold, true);
     }
 
     fn delete_fonts(&mut self) {
@@ -1304,10 +1112,7 @@ impl OverlayState {
     }
 }
 
-fn build_overlay_state(
-    screen: CapturedScreen,
-    on_close: Option<Box<dyn FnOnce()>>,
-) -> Result<OverlayState, String> {
+fn build_overlay_state(screen: CapturedScreen) -> Result<OverlayState, String> {
     if screen.monitors.is_empty() {
         return Err("sin monitores".into());
     }
@@ -1344,7 +1149,7 @@ fn build_overlay_state(
         bar_rect: RECT::default(),
         divider_x: 0,
         buttons: Vec::new(),
-        on_close_cb: on_close,
+        on_close_cb: None,
     };
     let mut pt = POINT::default();
     let _ = unsafe { GetCursorPos(&mut pt) };
@@ -1354,89 +1159,42 @@ fn build_overlay_state(
     Ok(st)
 }
 
-pub fn render_ui_preview_png(screen: CapturedScreen, out_path: &Path) -> Result<(), String> {
-    let w = screen.width;
-    let h = screen.height;
-    let mut st = build_overlay_state(screen, None)?;
-    let m = st.mon_rect();
-    let (mw, mh) = (m.right - m.left, m.bottom - m.top);
-    st.has_selection = true;
-    st.sel = RECT {
-        left: m.left + mw / 5,
-        top: m.top + mh / 4,
-        right: m.left + mw * 3 / 4,
-        bottom: m.top + mh * 2 / 3,
-    };
-    st.compute_toolbar();
-
-    unsafe {
-        let mem_dc = CreateCompatibleDC(HDC::default());
-        let old_mem = SelectObject(mem_dc, st.bmp_back.handle());
-        st.render_frame(mem_dc);
-        SelectObject(mem_dc, old_mem);
-        let _ = DeleteDC(mem_dc);
-    }
-
-    let file = std::fs::File::create(out_path).map_err(|e| format!("create png: {e}"))?;
-    let mut buf = std::io::BufWriter::new(file);
-    write_bgra_png(
-        st.bmp_back.pixels(),
-        w,
-        (0, 0, w, h),
-        &mut buf,
-        png::Compression::Default,
-    )
-}
-
 static CURRENT: AtomicIsize = AtomicIsize::new(0);
 
-thread_local! {
-    static CLASS_REGISTERED: RefCell<bool> = const { RefCell::new(false) };
-}
-
-fn ensure_overlay_class(hinst: HINSTANCE) {
-    CLASS_REGISTERED.with(|flag| {
-        if *flag.borrow() {
-            return;
-        }
-        let class_name: Vec<u16> = "HdrSnipOverlayWnd\0".encode_utf16().collect();
-        unsafe {
-            let wc = WNDCLASSW {
-                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
-                lpfnWndProc: Some(overlay_wnd_proc),
-                hInstance: hinst,
-                hCursor: LoadCursorW(None, IDC_CROSS).unwrap_or_default(),
-                lpszClassName: PCWSTR(class_name.as_ptr()),
-                ..Default::default()
-            };
-            RegisterClassW(&wc);
-        }
-        *flag.borrow_mut() = true;
-    });
-}
+const CLASS_NAME: PCWSTR = w!("HdrSnipOverlayWnd");
 
 pub fn show_overlay(screen: CapturedScreen, on_close: impl FnOnce() + 'static) {
     let hinst: HINSTANCE = unsafe { GetModuleHandleW(None).unwrap_or_default().into() };
-    ensure_overlay_class(hinst);
+    unsafe {
+        // Si ya estaba registrada, no hace nada.
+        RegisterClassW(&WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
+            lpfnWndProc: Some(overlay_wnd_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_CROSS).unwrap_or_default(),
+            lpszClassName: CLASS_NAME,
+            ..Default::default()
+        });
+    }
 
     let (x, y) = (screen.origin.x, screen.origin.y);
     let (width, height) = (screen.width as i32, screen.height as i32);
-    let Ok(built) = build_overlay_state(screen, None) else {
-        on_close();
-        return;
+    let mut state = match build_overlay_state(screen) {
+        Ok(state) => Box::new(state),
+        Err(e) => {
+            log(&format!("no se pudo abrir la captura: {e}"));
+            on_close();
+            return;
+        }
     };
-    let mut built = built;
-    built.on_close_cb = Some(Box::new(on_close));
-    let state = Box::new(built);
+    state.on_close_cb = Some(Box::new(on_close));
     let state_ptr = Box::into_raw(state);
 
-    let class_name: Vec<u16> = "HdrSnipOverlayWnd\0".encode_utf16().collect();
-    let title: Vec<u16> = "HDR Snip\0".encode_utf16().collect();
     unsafe {
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
-            PCWSTR(class_name.as_ptr()),
-            PCWSTR(title.as_ptr()),
+            CLASS_NAME,
+            w!("HDR Snip"),
             WS_POPUP,
             x,
             y,
@@ -1507,7 +1265,7 @@ fn execute_action(hwnd: HWND, st: &mut OverlayState, action: ToolbarBtn) {
                 // Si no se puede guardar en la carpeta del dia, se pregunta donde.
                 let saved = save_crop_to_daily_folder(&st.screen, r).map(Some).or_else(|e| {
                     log(&format!("guardar fallo en la carpeta del dia: {e}"));
-                    match prompt_save_png_dialog(HWND::default()) {
+                    match prompt_save_png_dialog() {
                         Some(path) => save_crop_png(&st.screen, r, &path).map(|_| Some(path)),
                         None => Ok(None),
                     }
@@ -1777,11 +1535,6 @@ unsafe extern "system" fn overlay_wnd_proc(
                             redraw(hwnd);
                         }
                     }
-                    DragMode::Creating => {
-                        st.sel.right = cx;
-                        st.sel.bottom = cy;
-                        redraw(hwnd);
-                    }
                     DragMode::Moving => {
                         let dx = cx - st.anchor.x;
                         let dy = cy - st.anchor.y;
@@ -1797,40 +1550,20 @@ unsafe extern "system" fn overlay_wnd_proc(
                         };
                         redraw(hwnd);
                     }
-                    DragMode::ResizeNW => {
-                        st.sel.left = cx;
-                        st.sel.top = cy;
-                        redraw(hwnd);
-                    }
-                    DragMode::ResizeN => {
-                        st.sel.top = cy;
-                        redraw(hwnd);
-                    }
-                    DragMode::ResizeNE => {
-                        st.sel.right = cx;
-                        st.sel.top = cy;
-                        redraw(hwnd);
-                    }
-                    DragMode::ResizeE => {
-                        st.sel.right = cx;
-                        redraw(hwnd);
-                    }
-                    DragMode::ResizeSE => {
-                        st.sel.right = cx;
-                        st.sel.bottom = cy;
-                        redraw(hwnd);
-                    }
-                    DragMode::ResizeS => {
-                        st.sel.bottom = cy;
-                        redraw(hwnd);
-                    }
-                    DragMode::ResizeSW => {
-                        st.sel.left = cx;
-                        st.sel.bottom = cy;
-                        redraw(hwnd);
-                    }
-                    DragMode::ResizeW => {
-                        st.sel.left = cx;
+                    mode => {
+                        use DragMode::*;
+                        if matches!(mode, ResizeNW | ResizeW | ResizeSW) {
+                            st.sel.left = cx;
+                        }
+                        if matches!(mode, Creating | ResizeNE | ResizeE | ResizeSE) {
+                            st.sel.right = cx;
+                        }
+                        if matches!(mode, ResizeNW | ResizeN | ResizeNE) {
+                            st.sel.top = cy;
+                        }
+                        if matches!(mode, Creating | ResizeSW | ResizeS | ResizeSE) {
+                            st.sel.bottom = cy;
+                        }
                         redraw(hwnd);
                     }
                 }
@@ -1958,7 +1691,6 @@ mod tests {
     use crate::capture::tests::{fake_desktop, rect};
     use std::cell::Cell;
     use std::rc::Rc;
-    use windows::core::w;
     use windows::Win32::Graphics::Gdi::UpdateWindow;
     use windows::Win32::System::DataExchange::{CloseClipboard, OpenClipboard};
     use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, SendMessageW};
@@ -1980,7 +1712,7 @@ mod tests {
             let closed = Rc::new(Cell::new(false));
             let c = closed.clone();
             show_overlay(screen, move || c.set(true));
-            let hwnd = unsafe { FindWindowW(w!("HdrSnipOverlayWnd"), PCWSTR::null()) }.unwrap();
+            let hwnd = unsafe { FindWindowW(CLASS_NAME, PCWSTR::null()) }.unwrap();
             Ui { hwnd, closed }
         }
         fn send(&self, msg: u32, x: i32, y: i32) {
@@ -2147,7 +1879,7 @@ mod tests {
 
     #[test]
     fn arrows_adjust_the_selection() {
-        let mut st = build_overlay_state(two_monitors(), None).unwrap();
+        let mut st = build_overlay_state(two_monitors()).unwrap();
         st.set_monitor(0);
         st.nudge(1, 1, false);
         assert!(!st.sel_valid(), "sin selección no hacen nada");
@@ -2168,7 +1900,7 @@ mod tests {
 
     #[test]
     fn loupe_stays_on_its_monitor() {
-        let mut st = build_overlay_state(two_monitors(), None).unwrap();
+        let mut st = build_overlay_state(two_monitors()).unwrap();
         for (mon, x, y) in [(0, 0, 0), (0, 1199, 799), (1, 1200, 0), (1, 2099, 599), (0, 600, 400)] {
             st.set_monitor(mon);
             st.cursor = POINT { x, y };
@@ -2338,7 +2070,7 @@ mod tests {
 
     #[test]
     fn partial_repaint_matches_a_full_one() {
-        let mut st = build_overlay_state(two_monitors(), None).unwrap();
+        let mut st = build_overlay_state(two_monitors()).unwrap();
         let dc = unsafe { CreateCompatibleDC(HDC::default()) };
         let old = unsafe { SelectObject(dc, st.bmp_back.handle()) };
         let steps = [
@@ -2395,7 +2127,7 @@ mod tests {
             (480, 640, 1.5, true),
             (320, 200, 3.0, true),
         ] {
-            let mut st = build_overlay_state(fake_screen(w, h, hdr), None).unwrap();
+            let mut st = build_overlay_state(fake_screen(w, h, hdr)).unwrap();
             st.scale = scale;
             let dc = unsafe { CreateCompatibleDC(HDC::default()) };
             let old = unsafe { SelectObject(dc, st.bmp_back.handle()) };

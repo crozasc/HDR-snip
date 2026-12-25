@@ -1,6 +1,5 @@
 use std::time::{Duration, Instant};
 
-use half::f16;
 use windows::core::{Interface, Result};
 use windows::Graphics::Capture::{
     Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession,
@@ -16,7 +15,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_SOURCE_DEVICE_NAME, QDC_ONLY_ACTIVE_PATHS,
 };
 use windows::Win32::Foundation::{
-    BOOL, ERROR_TIMEOUT, E_FAIL, E_POINTER, HWND, LPARAM, POINT, RECT, RPC_E_CHANGED_MODE,
+    BOOL, ERROR_TIMEOUT, E_FAIL, E_POINTER, HWND, LPARAM, POINT, RECT,
 };
 use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE;
 use windows::Win32::Graphics::Direct3D11::{
@@ -36,7 +35,6 @@ use windows::Win32::System::WinRT::Direct3D11::{
     CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess,
 };
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
-use windows::Win32::System::WinRT::{RoInitialize, RoUninitialize, RO_INIT_MULTITHREADED};
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetCursorPos, GetLayeredWindowAttributes, GetWindowLongPtrW,
@@ -46,6 +44,23 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 use crate::diag::log;
 use crate::dib::Dib;
+use crate::from_wide;
+
+/// Medio flotante de 16 bits a `f32`. Lo que no es un número pasa a 0.
+fn half_to_f32(bits: u16) -> f32 {
+    let mant = (bits & 0x3FF) as f32;
+    let abs = match (bits >> 10) & 0x1F {
+        0 => mant * 2f32.powi(-24),
+        31 if mant == 0.0 => f32::INFINITY,
+        31 => 0.0,
+        e => (1024.0 + mant) * 2f32.powi(e as i32 - 25),
+    };
+    if bits & 0x8000 != 0 {
+        -abs
+    } else {
+        abs
+    }
+}
 
 /// Brillo lineal (medio flotante de 16 bits) a sRGB de 8 bits, para los 65536 valores posibles.
 /// `white` es el blanco SDR del monitor: lo que brilla más se queda en blanco.
@@ -53,7 +68,7 @@ fn hdr_table(white: f32) -> Box<[u8; 65536]> {
     let inv = 1.0 / white.max(0.5);
     let mut table = Box::new([0u8; 65536]);
     for (bits, slot) in table.iter_mut().enumerate() {
-        let x = (f16::from_bits(bits as u16).to_f32() * inv).clamp(0.0, 1.0);
+        let x = (half_to_f32(bits as u16) * inv).clamp(0.0, 1.0);
         let srgb = if x <= 0.0031308 {
             x * 12.92
         } else {
@@ -64,25 +79,18 @@ fn hdr_table(white: f32) -> Box<[u8; 65536]> {
     table
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct DisplayHdrInfo {
-    #[allow(dead_code)]
-    pub hdr_supported: bool,
     pub hdr_enabled: bool,
+    /// Blanco SDR en múltiplos de 80 nits.
     pub sdr_white_mult: f32,
-    pub sdr_white_nits: f32,
-    #[allow(dead_code)]
-    pub device_name: String,
 }
 
 impl Default for DisplayHdrInfo {
     fn default() -> Self {
         Self {
-            hdr_supported: false,
             hdr_enabled: false,
             sdr_white_mult: 1.0,
-            sdr_white_nits: 80.0,
-            device_name: String::new(),
         }
     }
 }
@@ -155,12 +163,7 @@ fn monitor_info(hmon: HMONITOR) -> Option<(RECT, String)> {
     if !unsafe { GetMonitorInfoW(hmon, &mut info.monitorInfo as *mut _ as *mut _) }.as_bool() {
         return None;
     }
-    let name = &info.szDevice;
-    let len = name.iter().position(|&c| c == 0).unwrap_or(name.len());
-    Some((
-        info.monitorInfo.rcMonitor,
-        String::from_utf16_lossy(&name[..len]),
-    ))
+    Some((info.monitorInfo.rcMonitor, from_wide(&info.szDevice)))
 }
 
 /// HDR del monitor donde está el cursor, para el menú de la bandeja.
@@ -215,9 +218,8 @@ fn window_rect(hwnd: HWND) -> Option<RECT> {
             return None;
         }
         let mut class = [0u16; 32];
-        let len = GetClassNameW(hwnd, &mut class) as usize;
-        let class = String::from_utf16_lossy(&class[..len]);
-        if matches!(class.as_str(), "Progman" | "WorkerW") {
+        GetClassNameW(hwnd, &mut class);
+        if matches!(from_wide(&class).as_str(), "Progman" | "WorkerW") {
             return None; // el escritorio
         }
         // Sin la sombra ni el borde invisible que sí incluye `GetWindowRect`.
@@ -265,19 +267,21 @@ fn monitor_scale(hmon: HMONITOR) -> f32 {
     }
 }
 
-pub fn query_display_hdr_info(target_device: &str) -> DisplayHdrInfo {
+/// Datos del monitor con ese nombre o, si no aparece, del primero.
+fn query_display_hdr_info(target_device: &str) -> DisplayHdrInfo {
+    display_path(target_device).map_or_else(DisplayHdrInfo::default, |path| path_hdr_info(&path))
+}
+
+fn display_path(target_device: &str) -> Option<DISPLAYCONFIG_PATH_INFO> {
+    let (mut num_paths, mut num_modes) = (0u32, 0u32);
+    let mut paths;
     unsafe {
-        let mut num_paths = 0u32;
-        let mut num_modes = 0u32;
-        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
-            .is_err()
-            || num_paths == 0
-        {
-            return DisplayHdrInfo::default();
-        }
-        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
-        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes.max(1) as usize];
-        if QueryDisplayConfig(
+        GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut num_paths, &mut num_modes)
+            .ok()
+            .ok()?;
+        paths = vec![DISPLAYCONFIG_PATH_INFO::default(); num_paths as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); num_modes as usize];
+        QueryDisplayConfig(
             QDC_ONLY_ACTIVE_PATHS,
             &mut num_paths,
             paths.as_mut_ptr(),
@@ -285,97 +289,57 @@ pub fn query_display_hdr_info(target_device: &str) -> DisplayHdrInfo {
             modes.as_mut_ptr(),
             None,
         )
-        .is_err()
-        {
-            return DisplayHdrInfo::default();
-        }
+        .ok()
+        .ok()?;
+    }
+    paths.truncate(num_paths as usize);
 
-        let mut fallback: Option<DisplayHdrInfo> = None;
-        for path in &paths[..num_paths as usize] {
-            let mut src_name = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
-                    size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
-                    adapterId: path.sourceInfo.adapterId,
-                    id: path.sourceInfo.id,
-                },
-                ..Default::default()
-            };
-            let gdi_name = if DisplayConfigGetDeviceInfo(&mut src_name.header) == 0 {
-                let len = src_name
-                    .viewGdiDeviceName
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(src_name.viewGdiDeviceName.len());
-                String::from_utf16_lossy(&src_name.viewGdiDeviceName[..len])
-            } else {
-                String::new()
-            };
+    let is_target = |path: &&DISPLAYCONFIG_PATH_INFO| {
+        let mut source = DISPLAYCONFIG_SOURCE_DEVICE_NAME {
+            header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+                r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,
+                size: std::mem::size_of::<DISPLAYCONFIG_SOURCE_DEVICE_NAME>() as u32,
+                adapterId: path.sourceInfo.adapterId,
+                id: path.sourceInfo.id,
+            },
+            ..Default::default()
+        };
+        let found = unsafe { DisplayConfigGetDeviceInfo(&mut source.header) } == 0;
+        found && from_wide(&source.viewGdiDeviceName).eq_ignore_ascii_case(target_device)
+    };
+    paths.iter().find(is_target).or(paths.first()).copied()
+}
 
-            let mut adv = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
-                    size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
-                    adapterId: path.targetInfo.adapterId,
-                    id: path.targetInfo.id,
-                },
-                ..Default::default()
-            };
-            let adv_ok = DisplayConfigGetDeviceInfo(&mut adv.header) == 0;
-
-            let mut sdr = DISPLAYCONFIG_SDR_WHITE_LEVEL {
-                header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
-                    r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
-                    size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
-                    adapterId: path.targetInfo.adapterId,
-                    id: path.targetInfo.id,
-                },
-                ..Default::default()
-            };
-            let sdr_ok = DisplayConfigGetDeviceInfo(&mut sdr.header) == 0;
-
-            let val = if adv_ok { adv.Anonymous.value } else { 0 };
-            let hdr_supported = (val & 1) != 0;
-            let hdr_enabled = (val & 2) != 0;
-            let mult = if sdr_ok && sdr.SDRWhiteLevel > 0 {
+fn path_hdr_info(path: &DISPLAYCONFIG_PATH_INFO) -> DisplayHdrInfo {
+    let mut adv = DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,
+            size: std::mem::size_of::<DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: path.targetInfo.id,
+        },
+        ..Default::default()
+    };
+    let mut sdr = DISPLAYCONFIG_SDR_WHITE_LEVEL {
+        header: DISPLAYCONFIG_DEVICE_INFO_HEADER {
+            r#type: DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,
+            size: std::mem::size_of::<DISPLAYCONFIG_SDR_WHITE_LEVEL>() as u32,
+            adapterId: path.targetInfo.adapterId,
+            id: path.targetInfo.id,
+        },
+        ..Default::default()
+    };
+    unsafe {
+        let adv_ok = DisplayConfigGetDeviceInfo(&mut adv.header) == 0;
+        let sdr_ok = DisplayConfigGetDeviceInfo(&mut sdr.header) == 0;
+        DisplayHdrInfo {
+            // Bit 0: el monitor admite HDR. Bit 1: está activado.
+            hdr_enabled: adv_ok && adv.Anonymous.value & 2 != 0,
+            sdr_white_mult: if sdr_ok && sdr.SDRWhiteLevel > 0 {
                 (sdr.SDRWhiteLevel as f32 / 1000.0).max(0.5)
             } else {
                 1.0
-            };
-            let info = DisplayHdrInfo {
-                hdr_supported,
-                hdr_enabled,
-                sdr_white_mult: mult,
-                sdr_white_nits: (mult * 80.0).max(40.0),
-                device_name: gdi_name.clone(),
-            };
-            if !target_device.is_empty() && gdi_name.eq_ignore_ascii_case(target_device) {
-                return info;
-            }
-            if fallback.is_none() {
-                fallback = Some(info);
-            }
-        }
-        fallback.unwrap_or_default()
-    }
-}
-
-struct CaptureApartment(bool);
-
-impl CaptureApartment {
-    fn enter() -> Result<Self> {
-        match unsafe { RoInitialize(RO_INIT_MULTITHREADED) } {
-            Ok(()) => Ok(Self(true)),
-            Err(err) if err.code() == RPC_E_CHANGED_MODE => Ok(Self(false)),
-            Err(err) => Err(err),
-        }
-    }
-}
-
-impl Drop for CaptureApartment {
-    fn drop(&mut self) {
-        if self.0 {
-            unsafe { RoUninitialize() };
+            },
         }
     }
 }
@@ -552,7 +516,6 @@ pub fn capture_desktop() -> Result<CapturedScreen> {
         })
         .collect();
 
-    let _apartment = CaptureApartment::enter()?;
     let (device, ctx) = create_device()?;
     let mut bgra = Dib::new(width, height)?;
     let image = bgra.pixels_mut();
@@ -650,15 +613,32 @@ pub mod tests {
     }
 
     #[test]
+    fn half_floats_are_decoded() {
+        for (bits, value) in [
+            (0x0000, 0.0),
+            (0x0001, 2f32.powi(-24)),
+            (0x0400, 2f32.powi(-14)),
+            (0x3C00, 1.0),
+            (0x3555, 0.333_251_95),
+            (0x7BFF, 65504.0),
+            (0xC000, -2.0),
+        ] {
+            assert_eq!(half_to_f32(bits), value, "{bits:#06x}");
+        }
+    }
+
+    #[test]
     fn hdr_white_level_maps_to_white() {
         let table = hdr_table(2.5);
-        let at = |x: f32| table[f16::from_f32(x).to_bits() as usize];
-        assert_eq!((at(0.0), at(2.5), at(9.0), at(-1.0)), (0, 255, 255, 0));
+        let at = |bits: u16| table[bits as usize];
+        // 0, 2.5, 9 y -1 en medio flotante.
+        assert_eq!((at(0), at(0x4100), at(0x4880), at(0xBC00)), (0, 255, 255, 0));
+        assert_eq!((at(0x7C00), at(0x7E00)), (255, 0), "infinito y NaN");
         // Gris medio: 0.2140 lineal es 127-128 en sRGB.
-        assert!((127..=128).contains(&at(0.2140 * 2.5)));
-        let px: Vec<u8> = [2.5f32, 0.0, 9.0, 1.0]
+        assert!((127..=128).contains(&at(0x3848)), "0.2140 * 2.5");
+        let px: Vec<u8> = [0x4100u16, 0, 0x4880, 0x3C00]
             .iter()
-            .flat_map(|&v| f16::from_f32(v).to_bits().to_le_bytes())
+            .flat_map(|v| v.to_le_bytes())
             .collect();
         let mut out = [0u8; 4];
         hdr_row(&px, &mut out, &table);

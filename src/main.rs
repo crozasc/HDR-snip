@@ -19,7 +19,6 @@ use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
@@ -29,14 +28,14 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
     NIIF_NOSOUND, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
-    NOTIFYICONDATAW, NOTIFY_ICON_INFOTIP_FLAGS,
+    NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreateIconIndirect, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon,
-    DestroyMenu, DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW,
     LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, ICONINFO, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
     SM_CXSMICON, SM_CYSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
     WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
@@ -73,65 +72,7 @@ static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// Archivo que se muestra al pulsar el ultimo aviso.
 static LAST_SAVED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-fn create_tray_icon() -> HICON {
-    let w = 16usize;
-    let h = 16usize;
-    let mut bgra = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y * w + x) * 4;
-            let border = x <= 1 || x >= w - 2 || y <= 1 || y >= h - 2;
-            let inner_frame = (x == 4 || x == w - 5) && (y >= 4 && y <= h - 5)
-                || (y == 4 || y == h - 5) && (x >= 4 && x <= w - 5);
-            let center_dot = (x >= 7 && x <= 8) && (y >= 7 && y <= 8);
-            if center_dot {
-                bgra[i] = 0x24;
-                bgra[i + 1] = 0xBF;
-                bgra[i + 2] = 0xFB;
-                bgra[i + 3] = 255;
-            } else if inner_frame {
-                bgra[i] = 0xFF;
-                bgra[i + 1] = 0xFF;
-                bgra[i + 2] = 0xFF;
-                bgra[i + 3] = 255;
-            } else if border {
-                bgra[i] = 0xF8;
-                bgra[i + 1] = 0xBD;
-                bgra[i + 2] = 0x38;
-                bgra[i + 3] = 255;
-            } else {
-                bgra[i] = 0x3A;
-                bgra[i + 1] = 0x1E;
-                bgra[i + 2] = 0x15;
-                bgra[i + 3] = 255;
-            }
-        }
-    }
-    unsafe {
-        let color_bmp = CreateBitmap(w as i32, h as i32, 1, 32, Some(bgra.as_ptr() as *const _));
-        let mask_bits = vec![0u8; w * h / 8];
-        let mask_bmp = CreateBitmap(
-            w as i32,
-            h as i32,
-            1,
-            1,
-            Some(mask_bits.as_ptr() as *const _),
-        );
-        let info = ICONINFO {
-            fIcon: true.into(),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: mask_bmp,
-            hbmColor: color_bmp,
-        };
-        let icon = CreateIconIndirect(&info).unwrap_or_default();
-        let _ = DeleteObject(color_bmp);
-        let _ = DeleteObject(mask_bmp);
-        icon
-    }
-}
-
-/// Icono incluido en el .exe (recurso 1); si falta, se usa el dibujado por codigo.
+/// Icono incluido en el .exe (recurso 1); si falta (sin `poner-icono.ps1`), el genérico de Windows.
 fn load_app_icon(hinst: HINSTANCE) -> HICON {
     unsafe {
         LoadImageW(
@@ -143,8 +84,15 @@ fn load_app_icon(hinst: HINSTANCE) -> HICON {
             LR_DEFAULTCOLOR,
         )
         .map(|h| HICON(h.0))
-        .unwrap_or_else(|_| create_tray_icon())
+        .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+        .unwrap_or_default()
     }
+}
+
+/// Texto de un búfer de Windows, hasta el primer cero.
+pub fn from_wide(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
 }
 
 fn copy_wide(dst: &mut [u16], text: &str) {
@@ -164,20 +112,25 @@ fn tray_tip() -> String {
     format!("HDR Snip: {}{state}", settings::hotkey().name())
 }
 
-fn main_hwnd() -> HWND {
+pub fn main_hwnd() -> HWND {
     HWND(MAIN_HWND.load(Ordering::Relaxed) as *mut _)
+}
+
+/// Datos comunes de todas las llamadas sobre el icono de la bandeja.
+fn tray_data(flags: NOTIFY_ICON_DATA_FLAGS) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: main_hwnd(),
+        uID: 1,
+        uFlags: flags,
+        ..Default::default()
+    }
 }
 
 fn notify(title: &str, text: &str, kind: NOTIFY_ICON_INFOTIP_FLAGS, file: Option<PathBuf>) {
     *LAST_SAVED.lock().unwrap() = file;
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: main_hwnd(),
-        uID: 1,
-        uFlags: NIF_INFO,
-        dwInfoFlags: kind,
-        ..Default::default()
-    };
+    let mut nid = tray_data(NIF_INFO);
+    nid.dwInfoFlags = kind;
     copy_wide(&mut nid.szInfoTitle, title);
     copy_wide(&mut nid.szInfo, text);
     unsafe {
@@ -248,13 +201,7 @@ fn notify_settings_failed() {
 }
 
 fn update_tray_tip() {
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: main_hwnd(),
-        uID: 1,
-        uFlags: NIF_TIP,
-        ..Default::default()
-    };
+    let mut nid = tray_data(NIF_TIP);
     copy_wide(&mut nid.szTip, &tray_tip());
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
@@ -338,104 +285,58 @@ fn toggle_shortcut(which: Shortcut) {
     }
 }
 
-fn add_tray_icon(hwnd: HWND, icon: HICON) {
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: 1,
-        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-        uCallbackMessage: WM_TRAY_ICON,
-        hIcon: icon,
-        ..Default::default()
-    };
+fn add_tray_icon() {
+    let mut nid = tray_data(NIF_ICON | NIF_MESSAGE | NIF_TIP);
+    nid.uCallbackMessage = WM_TRAY_ICON;
+    nid.hIcon = HICON(TRAY_ICON.load(Ordering::Relaxed) as *mut _);
     copy_wide(&mut nid.szTip, &tray_tip());
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     }
 }
 
-fn remove_tray_icon(hwnd: HWND) {
-    let nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: 1,
-        ..Default::default()
-    };
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-    }
-}
-
 fn show_tray_menu(hwnd: HWND) {
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    let add = |flags, id: usize, text: &str| {
+        let _ = unsafe { AppendMenuW(menu, MF_STRING | flags, id, &HSTRING::from(text)) };
+    };
+    let separator = || {
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+    };
+    let check = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
+
+    add(MF_GRAYED, 0, &format!("HDR Snip {}", diag::VERSION));
+    let info = capture::hdr_info_under_cursor();
+    if info.hdr_enabled {
+        let (nits, mult) = (info.sdr_white_mult * 80.0, info.sdr_white_mult);
+        add(MF_GRAYED, 0, &format!("HDR ON · {nits:.0} nits ({mult:.2}x → sRGB)"));
+    } else {
+        add(MF_GRAYED, 0, tr("Monitor SDR (captura estándar)", "SDR display (standard capture)"));
+    }
+    separator();
+    let capture = tr("Capturar ahora", "Capture now");
+    add(MF_ENABLED, CMD_CAPTURE_NOW, &format!("{capture} ({})", settings::hotkey().name()));
+    add(check(hotkey::is_paused()), CMD_TOGGLE_PAUSE, tr("Pausar tecla", "Pause hotkey"));
+    add(MF_ENABLED, CMD_CHANGE_KEY, tr("Cambiar tecla...", "Change key..."));
+    separator();
+    add(MF_ENABLED, CMD_OPEN_FOLDER, tr("Abrir carpeta de capturas", "Open screenshots folder"));
+    add(MF_ENABLED, CMD_CHANGE_FOLDER, tr("Cambiar carpeta...", "Change folder..."));
+    separator();
+    let (autostart, start_menu) = (Shortcut::Autostart.exists(), Shortcut::StartMenu.exists());
+    add(check(autostart), CMD_AUTOSTART, tr("Iniciar con Windows", "Start with Windows"));
+    add(check(start_menu), CMD_START_MENU, tr("Mostrar en el menú Inicio", "Show in Start menu"));
+    separator();
+    add(MF_ENABLED, CMD_EXIT, tr("Salir", "Exit"));
+
     unsafe {
-        if let Ok(menu) = CreatePopupMenu() {
-            let info = capture::hdr_info_under_cursor();
-            let status_txt = if info.hdr_enabled {
-                format!(
-                    "HDR ON · {:.0} nits ({:.2}x → sRGB)\0",
-                    info.sdr_white_nits, info.sdr_white_mult
-                )
-            } else {
-                format!("{}\0", tr("Monitor SDR (captura estándar)", "SDR display (standard capture)"))
-            };
-            let status_w: Vec<u16> = status_txt.encode_utf16().collect();
-            let cap_w = HSTRING::from(format!(
-                "{} ({})",
-                tr("Capturar ahora", "Capture now"),
-                settings::hotkey().name()
-            ));
-            let pause_w = HSTRING::from(tr("Pausar tecla", "Pause hotkey"));
-            let exit_w = HSTRING::from(tr("Salir", "Exit"));
-            let key_w = HSTRING::from(tr("Cambiar tecla...", "Change key..."));
-            let open_w = HSTRING::from(tr("Abrir carpeta de capturas", "Open screenshots folder"));
-            let dir_w = HSTRING::from(tr("Cambiar carpeta...", "Change folder..."));
-            let auto_w = HSTRING::from(tr("Iniciar con Windows", "Start with Windows"));
-            let start_w = HSTRING::from(tr("Mostrar en el menú Inicio", "Show in Start menu"));
-
-            let ver_w = HSTRING::from(format!("HDR Snip {}", diag::VERSION));
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &ver_w);
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_w.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_CAPTURE_NOW, PCWSTR(cap_w.as_ptr()));
-            let pause_flags = MF_STRING
-                | if hotkey::is_paused() {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-            let _ = AppendMenuW(
-                menu,
-                pause_flags,
-                CMD_TOGGLE_PAUSE,
-                PCWSTR(pause_w.as_ptr()),
-            );
-            let _ = AppendMenuW(menu, MF_STRING, CMD_CHANGE_KEY, &key_w);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER, &open_w);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_CHANGE_FOLDER, &dir_w);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let check = |s: Shortcut| if s.exists() { MF_CHECKED } else { MF_UNCHECKED };
-            let auto_flags = MF_STRING | check(Shortcut::Autostart);
-            let _ = AppendMenuW(menu, auto_flags, CMD_AUTOSTART, &auto_w);
-            let start_flags = MF_STRING | check(Shortcut::StartMenu);
-            let _ = AppendMenuW(menu, start_flags, CMD_START_MENU, &start_w);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(exit_w.as_ptr()));
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
-        }
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let flags = TPM_LEFTALIGN | TPM_BOTTOMALIGN;
+        let _ = TrackPopupMenu(menu, flags, pt.x, pt.y, 0, hwnd, None);
+        let _ = DestroyMenu(menu);
     }
 }
 
@@ -510,15 +411,14 @@ unsafe extern "system" fn main_wnd_proc(
                 CMD_AUTOSTART => toggle_shortcut(Shortcut::Autostart),
                 CMD_START_MENU => toggle_shortcut(Shortcut::StartMenu),
                 CMD_EXIT => {
-                    remove_tray_icon(hwnd);
-                    PostQuitMessage(0);
+                    let _ = DestroyWindow(hwnd);
                 }
                 _ => {}
             }
             LRESULT(0)
         }
         WM_DESTROY => {
-            remove_tray_icon(hwnd);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(Default::default()));
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -528,7 +428,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         // El Explorador se reinicio: hay que volver a poner el icono.
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-            add_tray_icon(hwnd, HICON(TRAY_ICON.load(Ordering::Relaxed) as *mut _));
+            add_tray_icon();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -541,53 +441,6 @@ fn main() {
         // COM queda iniciado toda la vida del proceso. Si se apagara tras cada captura, Windows
         // podría descargar las DLL cuyas fábricas guarda `windows-core` y la siguiente fallaría.
         let _ = RoInitialize(RO_INIT_SINGLETHREADED);
-    }
-
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() >= 3 && args[1] == "--test-ui" {
-        let out_path = PathBuf::from(&args[2]);
-        match capture::capture_desktop() {
-            Ok(screen) => {
-                if let Err(e) = overlay::render_ui_preview_png(screen, &out_path) {
-                    eprintln!("PREVIEW_ERR: {e}");
-                    std::process::exit(2);
-                }
-                println!("OK_PREVIEW {}", out_path.display());
-                return;
-            }
-            Err(e) => {
-                eprintln!("CAPTURE_ERR: {e:?}");
-                std::process::exit(1);
-            }
-        }
-    }
-    if args.len() >= 3 && args[1] == "--test-capture" {
-        let out_path = PathBuf::from(&args[2]);
-        match capture::capture_desktop() {
-            Ok(screen) => {
-                let full = screen.full_rect();
-                if let Err(e) = clipboard::save_crop_png(&screen, full, &out_path) {
-                    eprintln!("SAVE_ERR: {e}");
-                    std::process::exit(2);
-                }
-                println!("OK {}x{} ms={:.1}", screen.width, screen.height, screen.capture_ms);
-                for m in &screen.monitors {
-                    println!(
-                        "  {:?} escala={} hdr={} sdr_nits={:.0} mult={:.2}x",
-                        m.rect,
-                        m.scale,
-                        m.hdr_info.hdr_enabled,
-                        m.hdr_info.sdr_white_nits,
-                        m.hdr_info.sdr_white_mult
-                    );
-                }
-                return;
-            }
-            Err(e) => {
-                eprintln!("CAPTURE_ERR: {e:?}");
-                std::process::exit(1);
-            }
-        }
     }
 
     let first_run = settings::load();
@@ -633,15 +486,14 @@ fn main() {
     };
     MAIN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
-    let icon = load_app_icon(hinst);
+    TRAY_ICON.store(load_app_icon(hinst).0 as isize, Ordering::SeqCst);
     diag::install_crash_handlers();
     diag::log(&format!("--- abierto, version {}", diag::VERSION));
-    TRAY_ICON.store(icon.0 as isize, Ordering::SeqCst);
     TASKBAR_CREATED.store(
         unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         Ordering::SeqCst,
     );
-    add_tray_icon(hwnd, icon);
+    add_tray_icon();
     if !cfg!(debug_assertions) {
         settings::repair_shortcuts();
     }
@@ -668,6 +520,5 @@ fn main() {
             DispatchMessageW(&msg);
         }
         diag::log("--- cerrado con normalidad");
-        let _ = DestroyIcon(icon);
     }
 }
