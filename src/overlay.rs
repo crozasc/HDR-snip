@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::path::Path;
 use std::sync::atomic::{AtomicIsize, Ordering};
+use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
@@ -72,6 +73,9 @@ const COL_FRAME_DARK: Rgba = Rgba::new(0, 0, 0, 170);
 const COL_HDR_DOT: Rgba = Rgba::rgb(16, 185, 129);
 const COL_WINDOW: Rgba = Rgba::rgb(52, 211, 153);
 
+/// Los botones salen junto al cursor: durante este tiempo un clic no los pulsa.
+const BAR_GUARD: Duration = Duration::from_millis(300);
+
 const fn colorref(r: u8, g: u8, b: u8) -> COLORREF {
     COLORREF((r as u32) | ((g as u32) << 8) | ((b as u32) << 16))
 }
@@ -135,6 +139,15 @@ struct OverlayState {
     clicked_button: bool,
     /// El último clic seleccionó una ventana: el segundo de un doble clic la copia.
     clicked_window: bool,
+    /// Botón pulsado: actúa al soltar encima de él.
+    pressed_btn: Option<ToolbarBtn>,
+    /// Segundo clic de un doble clic: copia al soltar si no se arrastró.
+    copy_on_release: bool,
+    press_pos: POINT,
+    /// Cuándo aparecieron los botones, para no aceptar un clic que no iba para ellos.
+    bar_since: Instant,
+    /// Selección hecha con un clic (ventana o pantalla): arrastrar dentro recorta, no la mueve.
+    auto_sel: bool,
     /// Ventana bajo el cursor mientras no hay selección.
     hover_win: Option<RECT>,
     /// Última posición del ratón, para la lupa.
@@ -229,6 +242,8 @@ impl OverlayState {
     fn select_rect(&mut self, r: RECT) {
         self.sel = r;
         self.has_selection = true;
+        self.auto_sel = true;
+        self.bar_since = Instant::now();
         self.drag_mode = DragMode::None;
         self.compute_toolbar();
     }
@@ -1319,6 +1334,11 @@ fn build_overlay_state(
         hint: None,
         clicked_button: false,
         clicked_window: false,
+        pressed_btn: None,
+        copy_on_release: false,
+        press_pos: POINT::default(),
+        bar_since: Instant::now(),
+        auto_sel: false,
         hover_win: None,
         cursor: POINT::default(),
         bar_rect: RECT::default(),
@@ -1518,7 +1538,7 @@ fn execute_action(hwnd: HWND, st: &mut OverlayState, action: ToolbarBtn) {
             redraw(hwnd);
         }
         ToolbarBtn::Cancel => unsafe {
-            log("captura cerrada: cancelada");
+            log("captura cerrada: boton de cancelar");
             let _ = DestroyWindow(hwnd);
         },
     }
@@ -1558,9 +1578,13 @@ fn on_left_down(hwnd: HWND, st: &mut OverlayState, x: i32, y: i32) {
     st.clicked_button = false;
     st.clicked_window = false;
     st.cursor = POINT { x, y };
+    st.pressed_btn = None;
+    st.copy_on_release = false;
+    st.press_pos = POINT { x, y };
     if let Some(btn) = st.hit_toolbar(x, y) {
-        st.clicked_button = true;
-        execute_action(hwnd, st, btn);
+        if st.bar_since.elapsed() >= BAR_GUARD {
+            st.pressed_btn = Some(btn);
+        }
         return;
     }
     let bar = st.bar_rect;
@@ -1572,8 +1596,12 @@ fn on_left_down(hwnd: HWND, st: &mut OverlayState, x: i32, y: i32) {
     }
     st.set_monitor(st.screen.monitor_at(x, y));
     st.prev_sel = st.sel_valid().then(|| st.normalized_sel());
-    let hit = st.hit_handle(x, y);
+    let mut hit = st.hit_handle(x, y);
+    if hit == DragMode::Moving && st.auto_sel {
+        hit = DragMode::None;
+    }
     if hit != DragMode::None {
+        st.auto_sel = false;
         st.drag_mode = hit;
         st.anchor = POINT { x, y };
         st.orig_sel = st.normalized_sel();
@@ -1602,10 +1630,11 @@ fn finish_drag(hwnd: HWND, st: &mut OverlayState) {
         return;
     }
     st.drag_mode = DragMode::None;
-    if !st.sel_valid() {
-        if let Some(prev) = st.prev_sel {
-            st.sel = prev;
-        }
+    if st.sel_valid() {
+        st.auto_sel = false;
+        st.bar_since = Instant::now();
+    } else if let Some(prev) = st.prev_sel {
+        st.sel = prev;
     }
     st.prev_sel = None;
     st.sel = st.normalized_sel();
@@ -1698,6 +1727,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                         DragMode::ResizeNE | DragMode::ResizeSW => IDC_SIZENESW,
                         DragMode::ResizeN | DragMode::ResizeS => IDC_SIZENS,
                         DragMode::ResizeE | DragMode::ResizeW => IDC_SIZEWE,
+                        DragMode::Moving if st.auto_sel => IDC_CROSS,
                         DragMode::Moving => IDC_SIZEALL,
                         _ => {
                             if st.has_selection {
@@ -1818,13 +1848,24 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let window = (st.drag_mode == DragMode::Creating && st.prev_sel.is_none())
                     .then(|| st.clickable_window(st.anchor.x, st.anchor.y))
                     .flatten();
+                let still = (x - st.press_pos.x).abs() < 4 && (y - st.press_pos.y).abs() < 4;
+                let copy = std::mem::take(&mut st.copy_on_release) && still;
+                if copy {
+                    // El temblor del doble clic no debe desplazar la selección.
+                    st.sel = st.prev_sel.unwrap_or(st.sel);
+                }
+                let pressed = st.pressed_btn.take().filter(|&b| st.hit_toolbar(x, y) == Some(b));
                 finish_drag(hwnd, st);
-                if let Some(r) = window {
+                if copy {
+                    execute_action(hwnd, st, ToolbarBtn::Copy);
+                } else if let Some(btn) = pressed {
+                    st.clicked_button = true;
+                    execute_action(hwnd, st, btn);
+                } else if let Some(r) = window {
                     st.select_rect(r);
                     st.clicked_window = true;
                     redraw(hwnd);
-                }
-                if let Some(btn) = btn {
+                } else if let Some(btn) = btn {
                     st.clicked_button = true;
                     st.hover_btn = None;
                     execute_action(hwnd, st, btn);
@@ -1840,22 +1881,26 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let inside = st.sel_valid()
                     && (r.left..=r.right).contains(&x)
                     && (r.top..=r.bottom).contains(&y);
-                if std::mem::take(&mut st.clicked_button) {
-                    return LRESULT(0);
-                }
-                // Los botones pueden haber aparecido justo bajo el cursor: no cuenta como pulsarlos.
+                let was_button = std::mem::take(&mut st.clicked_button);
                 let same_window = std::mem::take(&mut st.clicked_window);
-                if inside && (same_window || st.hit_toolbar(x, y).is_none()) {
-                    execute_action(hwnd, st, ToolbarBtn::Copy);
+                let on_bar = st.hit_toolbar(x, y).is_some();
+                let copy = inside && !was_button && (same_window || !on_bar);
+                if on_bar && (same_window || was_button) {
+                    // Los botones aparecieron bajo el cursor: el clic no era para ellos.
+                    st.press_pos = POINT { x, y };
                 } else {
                     on_left_down(hwnd, st, x, y);
                 }
+                // Copia al soltar: si en vez de eso se arrastra, es un recorte.
+                st.copy_on_release = copy;
             }
             LRESULT(0)
         }
         WM_CAPTURECHANGED => {
             // Otra ventana interrumpio el arrastre: se conserva lo seleccionado hasta ahora.
             if let Some(st) = get_state(hwnd) {
+                st.pressed_btn = None;
+                st.copy_on_release = false;
                 finish_drag(hwnd, st);
             }
             LRESULT(0)
@@ -1869,7 +1914,8 @@ unsafe extern "system" fn overlay_wnd_proc(
             if let Some(st) = get_state(hwnd) {
                 let vk = wparam.0 as u16;
                 if vk == VK_ESCAPE.0 {
-                    execute_action(hwnd, st, ToolbarBtn::Cancel);
+                    log("captura cerrada: tecla Esc");
+                    let _ = DestroyWindow(hwnd);
                 } else if vk == VK_RETURN.0 || vk == VK_C.0 || vk == VK_S.0 {
                     if !st.sel_valid() && st.drag_mode == DragMode::None {
                         // Sin selección vale la pantalla donde está el cursor.
@@ -2048,7 +2094,10 @@ mod tests {
         assert!(ui.selected());
         assert_eq!(st().normalized_sel(), back);
         // El segundo clic del doble clic intenta copiar, no crea otra selección.
-        with_busy_clipboard(|| ui.send(WM_LBUTTONDBLCLK, 200, 600));
+        with_busy_clipboard(|| {
+            ui.send(WM_LBUTTONDBLCLK, 200, 600);
+            ui.send(WM_LBUTTONUP, 201, 600);
+        });
         assert_eq!((st().normalized_sel(), st().drag_mode), (back, DragMode::None));
 
         // Con una selección hecha, un clic fuera la conserva; arrastrar sobre ventanas recorta.
@@ -2057,6 +2106,43 @@ mod tests {
         ui.drag((1100, 50), (1150, 90));
         assert_eq!(st().normalized_sel(), rect(1100, 50, 1150, 90));
         ui.key(VK_ESCAPE.0);
+    }
+
+    #[test]
+    fn quick_clicks_never_close_the_capture() {
+        let _one = ONE_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let mut screen = fake_screen(1200, 800, false);
+        let full = rect(0, 0, 1200, 760);
+        screen.windows = vec![full];
+        let ui = Ui::open(screen);
+        let st = || get_state(ui.hwnd).unwrap();
+        let cancel = || {
+            let r = st().buttons[3].rect;
+            ((r.left + r.right) / 2, (r.top + r.bottom) / 2)
+        };
+
+        // Clic y, enseguida, arrastre: Windows lo envía como doble clic, pero es un recorte.
+        ui.click(300, 300);
+        assert_eq!(st().normalized_sel(), full);
+        ui.send(WM_LBUTTONDBLCLK, 300, 300);
+        assert!(!ui.closed.get());
+        ui.send(WM_MOUSEMOVE, 600, 500);
+        ui.send(WM_LBUTTONUP, 600, 500);
+        assert!(ui.selected());
+        assert_eq!(st().normalized_sel(), rect(300, 300, 600, 500));
+
+        // Un clic que cae en la X recién aparecida no cancela.
+        let (x, y) = cancel();
+        ui.click(x, y);
+        assert!(ui.selected());
+
+        // Pasado un momento actúa, pero al soltar encima.
+        std::thread::sleep(BAR_GUARD + Duration::from_millis(20));
+        ui.send(WM_LBUTTONDOWN, x, y);
+        ui.send(WM_LBUTTONUP, 50, 50);
+        assert!(ui.selected(), "soltar fuera se arrepiente");
+        ui.click(x, y);
+        assert!(ui.closed.get());
     }
 
     #[test]
