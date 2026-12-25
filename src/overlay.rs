@@ -43,9 +43,11 @@ const COL_SURFACE_BORDER: Rgba = Rgba::new(255, 255, 255, 52);
 const COL_OUTER_HALO: Rgba = Rgba::new(0, 0, 0, 145);
 const COL_DIVIDER: Rgba = Rgba::new(255, 255, 255, 42);
 
-const COL_PRIMARY: Rgba = Rgba::rgb(5, 150, 105);
-const COL_PRIMARY_HOVER: Rgba = Rgba::rgb(16, 185, 129);
+// Con texto blanco encima: el contraste no debe bajar de 4,5 (lo comprueba una prueba).
+const COL_PRIMARY: Rgba = Rgba::rgb(4, 116, 84);
+const COL_PRIMARY_HOVER: Rgba = Rgba::rgb(4, 133, 95);
 const COL_PRIMARY_RIM: Rgba = Rgba::new(255, 255, 255, 46);
+const COL_PRIMARY_RIM_HOVER: Rgba = Rgba::new(255, 255, 255, 120);
 const COL_PRIMARY_KBD_BG: Rgba = Rgba::new(0, 0, 0, 68);
 const COL_PRIMARY_KBD_BD: Rgba = Rgba::new(255, 255, 255, 72);
 
@@ -126,6 +128,10 @@ struct OverlayState {
     /// Selección anterior, por si el nuevo arrastre resulta ser un clic suelto.
     prev_sel: Option<RECT>,
     hover_btn: Option<ToolbarBtn>,
+    /// Ayuda de arriba tal como se dibujó; `None` si no se ve.
+    hint: Option<HintLayout>,
+    /// El último clic fue en un botón: el segundo de un doble clic no debe copiar.
+    clicked_button: bool,
     bar_rect: RECT,
     divider_x: i32,
     buttons: Vec<ButtonLayout>,
@@ -447,6 +453,19 @@ impl OverlayState {
         }
     }
 
+    /// Botón de la ayuda bajo el punto. Solo se ve mientras no hay selección.
+    fn hit_hint(&self, x: i32, y: i32) -> Option<ToolbarBtn> {
+        let hint = self.hint.as_ref().filter(|_| !self.sel_valid())?;
+        let inside = |r: RECT| (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y);
+        if inside(hint.btn_full) {
+            Some(ToolbarBtn::Full)
+        } else if inside(hint.btn_esc) {
+            Some(ToolbarBtn::Cancel)
+        } else {
+            None
+        }
+    }
+
     fn hit_toolbar(&self, x: i32, y: i32) -> Option<ToolbarBtn> {
         for b in &self.buttons {
             if x >= b.rect.left && x <= b.rect.right && y >= b.rect.top && y <= b.rect.bottom {
@@ -706,6 +725,18 @@ impl OverlayState {
             canvas.fill_rect_i32(hl.div1_x, div_y, 1, div_h, COL_DIVIDER);
             canvas.fill_rect_i32(hl.div2_x, div_y, 1, div_h, COL_DIVIDER);
 
+            for (kind, r, bg, bd) in [
+                (ToolbarBtn::Full, hl.btn_full, COL_SEC_HOVER_BG, COL_SEC_HOVER_BD),
+                (ToolbarBtn::Cancel, hl.btn_esc, COL_CANCEL_HOVER_BG, COL_CANCEL_HOVER_BD),
+            ] {
+                if self.hover_btn == Some(kind) {
+                    let (x, y) = (r.left as f32, r.top as f32);
+                    let (bw, bh) = ((r.right - r.left) as f32, (r.bottom - r.top) as f32);
+                    canvas.fill_round_rect(x, y, bw, bh, 7.0 * s, bg);
+                    canvas.stroke_round_rect(x, y, bw, bh, 7.0 * s, 1.0, bd);
+                }
+            }
+
             for kr in [hl.kbd_f, hl.kbd_esc] {
                 let kw = (kr.right - kr.left) as f32;
                 let kh = (kr.bottom - kr.top) as f32;
@@ -783,7 +814,7 @@ impl OverlayState {
                 match (b.kind, hovered) {
                     (ToolbarBtn::Copy, true) => {
                         canvas.fill_round_rect(rx, ry, rw, rh, btn_rad, COL_PRIMARY_HOVER);
-                        canvas.stroke_round_rect(rx, ry, rw, rh, btn_rad, 1.0, COL_PRIMARY_RIM);
+                        canvas.stroke_round_rect(rx, ry, rw, rh, btn_rad, 1.0, COL_PRIMARY_RIM_HOVER);
                     }
                     (ToolbarBtn::Copy, false) => {
                         canvas.fill_round_rect(rx, ry, rw, rh, btn_rad, COL_PRIMARY);
@@ -852,6 +883,8 @@ impl OverlayState {
                 }
             }
         }
+
+        self.hint = hint_info;
 
         // Los textos van siempre dentro de los recuadros ya dibujados.
         let drawn = union(canvas.drawn(), sel_now);
@@ -1006,6 +1039,7 @@ fn union(a: RECT, b: RECT) -> RECT {
     }
 }
 
+#[derive(Clone, Copy)]
 struct HintLayout {
     bar: RECT,
     txt_drag: RECT,
@@ -1015,6 +1049,9 @@ struct HintLayout {
     div2_x: i32,
     txt_esc: RECT,
     kbd_esc: RECT,
+    /// Zonas que se pueden pulsar: texto y tecla juntos.
+    btn_full: RECT,
+    btn_esc: RECT,
 }
 
 fn compute_hint_layout(st: &OverlayState, dc: HDC) -> HintLayout {
@@ -1094,8 +1131,18 @@ fn compute_hint_layout(st: &OverlayState, dc: HDC) -> HintLayout {
         bottom: ky + kbd_h,
     };
 
+    let edge = st.px(4.0);
+    let button = |left: i32, right: i32| RECT {
+        left: left + edge,
+        top: by + edge,
+        right: right - edge,
+        bottom: by + bar_h - edge,
+    };
+
     HintLayout {
         bar,
+        btn_full: button(div1_x, div2_x),
+        btn_esc: button(div2_x, bar.right),
         txt_drag,
         div1_x,
         txt_full,
@@ -1221,6 +1268,8 @@ fn build_overlay_state(
         orig_sel: RECT::default(),
         prev_sel: None,
         hover_btn: None,
+        hint: None,
+        clicked_button: false,
         bar_rect: RECT::default(),
         divider_x: 0,
         buttons: Vec::new(),
@@ -1455,7 +1504,9 @@ pub fn offer_key(pressed: Hotkey) -> bool {
 }
 
 fn on_left_down(hwnd: HWND, st: &mut OverlayState, x: i32, y: i32) {
+    st.clicked_button = false;
     if let Some(btn) = st.hit_toolbar(x, y) {
+        st.clicked_button = true;
         execute_action(hwnd, st, btn);
         return;
     }
@@ -1576,7 +1627,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let _ = GetCursorPos(&mut pt);
                 let x = pt.x - st.screen.origin.x;
                 let y = pt.y - st.screen.origin.y;
-                let cur_id = if st.hit_toolbar(x, y).is_some() {
+                let cur_id = if st.hit_toolbar(x, y).or(st.hit_hint(x, y)).is_some() {
                     IDC_HAND
                 } else {
                     match st.hit_handle(x, y) {
@@ -1624,7 +1675,7 @@ unsafe extern "system" fn overlay_wnd_proc(
                 }
                 match st.drag_mode {
                     DragMode::None => {
-                        let hov = st.hit_toolbar(x, y);
+                        let hov = st.hit_toolbar(x, y).or(st.hit_hint(x, y));
                         if hov != st.hover_btn {
                             st.hover_btn = hov;
                             redraw(hwnd);
@@ -1692,7 +1743,18 @@ unsafe extern "system" fn overlay_wnd_proc(
         }
         WM_LBUTTONUP => {
             if let Some(st) = get_state(hwnd) {
+                // La ayuda actúa al soltar: así se puede empezar un recorte encima de ella.
+                let (x, y) = mouse_xy(lparam);
+                let btn = st.hit_hint(x, y).filter(|_| {
+                    st.drag_mode == DragMode::Creating
+                        && st.hit_hint(st.anchor.x, st.anchor.y) == st.hit_hint(x, y)
+                });
                 finish_drag(hwnd, st);
+                if let Some(btn) = btn {
+                    st.clicked_button = true;
+                    st.hover_btn = None;
+                    execute_action(hwnd, st, btn);
+                }
             }
             let _ = ReleaseCapture();
             LRESULT(0)
@@ -1704,6 +1766,9 @@ unsafe extern "system" fn overlay_wnd_proc(
                 let inside = st.sel_valid()
                     && (r.left..=r.right).contains(&x)
                     && (r.top..=r.bottom).contains(&y);
+                if std::mem::take(&mut st.clicked_button) {
+                    return LRESULT(0);
+                }
                 if inside && st.hit_toolbar(x, y).is_none() {
                     execute_action(hwnd, st, ToolbarBtn::Copy);
                 } else {
@@ -1951,6 +2016,76 @@ mod tests {
             assert_eq!(differ, 0, "{a:?} a {b:?}");
         }
         ui.key(VK_ESCAPE.0);
+    }
+
+    #[test]
+    fn help_bar_can_be_clicked() {
+        let _one = ONE_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
+        let draw = |ui: &Ui| {
+            let st = get_state(ui.hwnd).unwrap();
+            unsafe {
+                let dc = CreateCompatibleDC(HDC::default());
+                let old = SelectObject(dc, st.bmp_back.handle());
+                st.render_frame(dc);
+                SelectObject(dc, old);
+                let _ = DeleteDC(dc);
+            }
+            st.hint.expect("la ayuda se ve")
+        };
+        let middle = |r: RECT| ((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+
+        let ui = Ui::open(fake_screen(1200, 800, false));
+        let hint = draw(&ui);
+        let (x, y) = middle(hint.btn_full);
+
+        // Pasar por encima lo resalta y un clic en el texto de arrastrar no hace nada.
+        ui.send(WM_MOUSEMOVE, x, y);
+        assert_eq!(get_state(ui.hwnd).unwrap().hover_btn, Some(ToolbarBtn::Full));
+        let (tx, ty) = middle(hint.txt_drag);
+        ui.click(tx, ty);
+        assert!(!ui.selected() && !ui.closed.get());
+
+        // Un arrastre que empieza encima recorta en vez de pulsar.
+        ui.drag((x, y), (x + 200, y + 200));
+        assert_eq!(get_state(ui.hwnd).unwrap().normalized_sel(), rect(x, y, x + 200, y + 200));
+        ui.key(VK_ESCAPE.0);
+
+        // Doble clic en "Pantalla completa": selecciona, pero no copia ni cierra.
+        let ui = Ui::open(fake_screen(1200, 800, false));
+        draw(&ui);
+        ui.click(x, y);
+        assert_eq!(get_state(ui.hwnd).unwrap().normalized_sel(), rect(0, 0, 1200, 800));
+        ui.send(WM_LBUTTONDBLCLK, x, y);
+        ui.send(WM_LBUTTONUP, x, y);
+        assert!(ui.selected());
+        ui.key(VK_ESCAPE.0);
+
+        // Pulsar en un botón y soltar en el otro no hace nada; "Salir" cierra.
+        let ui = Ui::open(fake_screen(1200, 800, false));
+        draw(&ui);
+        let (ex, ey) = middle(hint.btn_esc);
+        ui.drag((x, y), (ex, y + 1));
+        assert!(!ui.selected() && !ui.closed.get());
+        ui.click(ex, ey);
+        assert!(ui.closed.get());
+    }
+
+    #[test]
+    fn button_text_has_enough_contrast() {
+        let linear = |c: u8| {
+            let c = c as f32 / 255.0;
+            if c <= 0.04045 {
+                c / 12.92
+            } else {
+                ((c + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        for c in [COL_PRIMARY, COL_PRIMARY_HOVER] {
+            let light = 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
+            let contrast = 1.05 / (light + 0.05);
+            println!("{c:?}: {contrast:.2}");
+            assert!(contrast >= 4.5);
+        }
     }
 
     #[test]

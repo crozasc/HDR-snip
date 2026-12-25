@@ -24,6 +24,8 @@ El programa no está firmado, así que Windows puede avisar la primera vez que l
 | F | Selecciona la pantalla donde está el cursor. Otra vez: todas las pantallas |
 | Esc o clic derecho | Cancela |
 
+Los botones y la ayuda de la parte superior también se pueden pulsar con el ratón.
+
 Con varios monitores se capturan todos a la vez: puedes recortar en cualquiera o arrastrar de uno a otro.
 
 ## Opciones
