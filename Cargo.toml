@@ -1,15 +1,13 @@
 [package]
 name = "hdr-snip"
-version = "0.3.0"
+version = "0.4.3"
 edition = "2021"
 license = "MIT"
 repository = "https://github.com/crozasc/HDR-snip"
 description = "Capturas de pantalla con colores correctos en monitores HDR para Windows. Basado en hdr-snip de Junior774."
 
 [dependencies]
-half = "2.4"
 png = "0.17"
-windows-core = "0.58"
 
 [dependencies.windows]
 version = "0.58"
@@ -18,11 +16,11 @@ features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Storage_FileSystem",
-    "Win32_UI_Shell_Common",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_System_Com",
@@ -45,6 +43,10 @@ features = [
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
 ]
+
+# Las pruebas dibujan mucho: optimizadas tardan bastante menos.
+[profile.test]
+opt-level = 1
 
 [profile.release]
 opt-level = 3

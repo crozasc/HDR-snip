@@ -1,9 +1,10 @@
-//! Ventana pequeña para elegir la tecla de captura. Las teclas llegan desde el hook de `main`.
+//! Ventana pequeña para elegir la tecla de captura. Las teclas llegan desde el hook de `hotkey`.
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicIsize, AtomicU8, Ordering};
 
 use windows::core::{HSTRING, PCWSTR};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{BOOL, COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
     InvalidateRect, SelectObject, SetBkMode, SetTextColor, DT_CENTER, DT_WORDBREAK, PAINTSTRUCT,
@@ -12,17 +13,20 @@ use windows::Win32::Graphics::Gdi::{
 use windows::Win32::UI::HiDpi::GetDpiForSystem;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetForegroundWindow,
-    GetSystemMetrics, PostMessageW, RegisterClassW, SetForegroundWindow, ShowWindow, SM_CXSCREEN,
+    GetSystemMetrics, LoadCursorW, PostMessageW, RegisterClassW, SetForegroundWindow, ShowWindow,
+    IDC_ARROW, SM_CXSCREEN,
     SM_CYSCREEN, SW_SHOW, WM_APP, WM_CLOSE, WM_DESTROY, WM_PAINT, WNDCLASSW, WS_CAPTION,
     WS_EX_TOPMOST, WS_POPUP, WS_SYSMENU,
 };
 
+use crate::hotkey;
 use crate::settings::{self, tr, Hotkey};
 
 const WM_KEY_PICKED: u32 = WM_APP + 20;
 
 static PICK_HWND: AtomicIsize = AtomicIsize::new(0);
-static REJECTED: AtomicBool = AtomicBool::new(false);
+/// Por qué no valió la última tecla: 0 nada, 1 se usa para escribir, 2 es AltGr.
+static REJECTED: AtomicU8 = AtomicU8::new(0);
 
 fn current() -> Option<HWND> {
     let raw = PICK_HWND.load(Ordering::Relaxed);
@@ -54,11 +58,12 @@ pub fn open(hinst: HINSTANCE) {
             let _ = SetForegroundWindow(hwnd);
             return;
         }
-        REJECTED.store(false, Ordering::Relaxed);
+        REJECTED.store(0, Ordering::Relaxed);
         let class = HSTRING::from("HdrSnipPickWnd");
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wnd_proc),
             hInstance: hinst,
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
             lpszClassName: PCWSTR(class.as_ptr()),
             ..Default::default()
         };
@@ -81,6 +86,15 @@ pub fn open(hinst: HINSTANCE) {
         );
         if let Ok(hwnd) = hwnd {
             PICK_HWND.store(hwnd.0 as isize, Ordering::Relaxed);
+            hotkey::need_hook(hotkey::FOR_PICKER, true);
+            // Barra de título oscura, como el resto de la ventana.
+            let dark = BOOL(1);
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const _ as *const _,
+                std::mem::size_of::<BOOL>() as u32,
+            );
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetForegroundWindow(hwnd);
         }
@@ -92,7 +106,7 @@ unsafe fn paint(hwnd: HWND) {
     let dc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
-    let bg = CreateSolidBrush(COLORREF(0x0024_1C18));
+    let bg = CreateSolidBrush(COLORREF(0x0017_1311));
     FillRect(dc, &rc, bg);
     let _ = DeleteObject(bg);
 
@@ -124,12 +138,20 @@ unsafe fn paint(hwnd: HWND) {
         ),
         tr("Esc para cancelar", "Esc to cancel")
     );
-    let (note, color) = if REJECTED.load(Ordering::Relaxed) {
+    let rejected = REJECTED.load(Ordering::Relaxed);
+    let (note, color) = if rejected != 0 {
         (
-            tr(
-                "Esa tecla se usa para escribir. Combínala con Ctrl, Alt o Win.",
-                "That key is used for typing. Combine it with Ctrl, Alt or Win.",
-            )
+            if rejected == 2 {
+                tr(
+                    "Ctrl + Alt es como AltGr y con esa tecla escribe un carácter. Prueba otra.",
+                    "Ctrl + Alt works as AltGr and types a character with that key. Try another.",
+                )
+            } else {
+                tr(
+                    "Esa tecla se usa para escribir. Combínala con Ctrl, Alt o Win.",
+                    "That key is used for typing. Combine it with Ctrl, Alt or Win.",
+                )
+            }
             .to_string(),
             COLORREF(0x0070_80FF),
         )
@@ -173,11 +195,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             let hk = Hotkey::unpack(wp.0 as u32);
             if hk.vk == 0x1B {
                 let _ = DestroyWindow(hwnd);
-            } else if hk.is_allowed() {
+            } else if hk.is_allowed() && !hk.types_with_altgr() {
                 let _ = DestroyWindow(hwnd);
                 crate::hotkey_changed(settings::set_hotkey(hk));
             } else {
-                REJECTED.store(true, Ordering::Relaxed);
+                let why = if hk.is_allowed() { 2 } else { 1 };
+                REJECTED.store(why, Ordering::Relaxed);
                 let _ = InvalidateRect(hwnd, None, true);
             }
             LRESULT(0)
@@ -188,6 +211,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
         }
         WM_DESTROY => {
             PICK_HWND.store(0, Ordering::Relaxed);
+            hotkey::need_hook(hotkey::FOR_PICKER, false);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wp, lp),

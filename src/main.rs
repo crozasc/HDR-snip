@@ -4,49 +4,44 @@ mod capture;
 mod clipboard;
 mod diag;
 mod dib;
+mod hotkey;
 mod overlay;
 mod picker;
 mod settings;
 mod ui_draw;
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU16, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use settings::{tr, Hotkey, Shortcut};
+use settings::{tr, Lang, Shortcut};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
-use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::System::WinRT::{RoInitialize, RO_INIT_SINGLETHREADED};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP,
-    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
-};
 use windows::Win32::UI::Shell::{
     ShellExecuteW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO,
     NIIF_NOSOUND, NIIF_WARNING, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIN_BALLOONUSERCLICK,
-    NOTIFYICONDATAW, NOTIFY_ICON_INFOTIP_FLAGS,
+    NOTIFYICONDATAW, NOTIFY_ICON_DATA_FLAGS, NOTIFY_ICON_INFOTIP_FLAGS,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CallNextHookEx, CreateIconIndirect, CreatePopupMenu, CreateWindowExW,
-    DefWindowProcW, DestroyIcon, DestroyMenu, DispatchMessageW, GetCursorPos, GetMessageW,
-    FindWindowW, GetSystemMetrics, RegisterWindowMessageW, SW_SHOWNORMAL, LoadImageW, IMAGE_ICON, LR_DEFAULTCOLOR, SM_CXSMICON, SM_CYSMICON,
-    PostMessageW, PostQuitMessage, RegisterClassW, SetForegroundWindow, SetWindowsHookExW,
-    TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, HHOOK, HICON, ICONINFO, KBDLLHOOKSTRUCT,
-    MF_CHECKED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, WH_KEYBOARD_LL, WM_APP, WM_COMMAND, WM_DESTROY, WM_KEYDOWN, WM_KEYUP,
-    WM_LBUTTONUP, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+    DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW,
+    LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION, IMAGE_ICON,
+    LR_DEFAULTCOLOR, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    SM_CXSMICON, SM_CYSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
+    WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
 
 const WM_TRAY_ICON: u32 = WM_APP + 1;
-const WM_TRIGGER_SNIP: u32 = WM_APP + 2;
+pub const WM_TRIGGER_SNIP: u32 = WM_APP + 2;
 const WM_ALREADY_OPEN: u32 = WM_APP + 3;
 
 // La version de pruebas (debug) puede convivir con la instalada.
@@ -69,180 +64,17 @@ const CMD_OPEN_FOLDER: usize = 1005;
 const CMD_CHANGE_FOLDER: usize = 1006;
 const CMD_AUTOSTART: usize = 1007;
 const CMD_START_MENU: usize = 1008;
+const CMD_LANG_EN: usize = 1009;
+const CMD_LANG_ES: usize = 1010;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
-static PAUSED: AtomicBool = AtomicBool::new(false);
-static HOOK_HANDLE: AtomicIsize = AtomicIsize::new(0);
-static SWALLOWED_VK: AtomicU16 = AtomicU16::new(0);
 static TRAY_ICON: AtomicIsize = AtomicIsize::new(0);
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// Archivo que se muestra al pulsar el ultimo aviso.
 static LAST_SAVED: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-fn is_key_down(vk: VIRTUAL_KEY) -> bool {
-    unsafe { (GetAsyncKeyState(vk.0 as i32) as u16 & 0x8000) != 0 }
-}
-
-/// Evita que se abra el menú Inicio (Win) o el de la ventana (Alt) al soltar la combinación.
-fn mask_menu_keys() {
-    let key = |flags| INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(0xE8),
-                dwFlags: flags,
-                ..Default::default()
-            },
-        },
-    };
-    let inputs = [key(Default::default()), key(KEYEVENTF_KEYUP)];
-    unsafe {
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-    }
-}
-
-fn is_modifier(vk: u16) -> bool {
-    matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5 | 0xE8)
-}
-
-fn pressed_hotkey(kb: &KBDLLHOOKSTRUCT) -> Hotkey {
-    let mut mods = 0;
-    if is_key_down(VK_CONTROL) {
-        mods |= settings::MOD_CTRL;
-    }
-    if is_key_down(VK_MENU) {
-        mods |= settings::MOD_ALT;
-    }
-    if is_key_down(VK_SHIFT) {
-        mods |= settings::MOD_SHIFT;
-    }
-    if is_key_down(VK_LWIN) || is_key_down(VK_RWIN) {
-        mods |= settings::MOD_WIN;
-    }
-    Hotkey {
-        vk: kb.vkCode as u16,
-        mods,
-        ext: kb.flags.0 & 0x01 != 0,
-    }
-}
-
-unsafe extern "system" fn ll_keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
-        let msg = wparam.0 as u32;
-        let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-        let vk = VIRTUAL_KEY(kb.vkCode as u16);
-
-        if (msg == WM_KEYUP || msg == WM_SYSKEYUP) && vk.0 != 0 {
-            if SWALLOWED_VK
-                .compare_exchange(vk.0, 0, Ordering::SeqCst, Ordering::Relaxed)
-                .is_ok()
-            {
-                return LRESULT(1);
-            }
-        }
-
-        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-            && !is_modifier(vk.0)
-            && picker::offer_key(pressed_hotkey(kb))
-        {
-            SWALLOWED_VK.store(vk.0, Ordering::SeqCst);
-            mask_menu_keys();
-            return LRESULT(1);
-        }
-
-        if (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && overlay::offer_key(pressed_hotkey(kb)) {
-            SWALLOWED_VK.store(vk.0, Ordering::SeqCst);
-            return LRESULT(1);
-        }
-
-        if !PAUSED.load(Ordering::Relaxed)
-            && !OVERLAY_OPEN.load(Ordering::Relaxed)
-            && (msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN)
-        {
-            let pressed = pressed_hotkey(kb);
-
-            if settings::hotkey().matches(pressed) {
-                SWALLOWED_VK.store(vk.0, Ordering::SeqCst);
-                if pressed.mods & (settings::MOD_WIN | settings::MOD_ALT) != 0 {
-                    mask_menu_keys();
-                }
-                let raw_hwnd = MAIN_HWND.load(Ordering::Relaxed);
-                if raw_hwnd != 0 {
-                    let _ = PostMessageW(
-                        HWND(raw_hwnd as *mut _),
-                        WM_TRIGGER_SNIP,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
-                }
-                return LRESULT(1);
-            }
-        }
-    }
-    let hook = HHOOK(HOOK_HANDLE.load(Ordering::Relaxed) as *mut _);
-    CallNextHookEx(hook, code, wparam, lparam)
-}
-
-fn create_tray_icon() -> HICON {
-    let w = 16usize;
-    let h = 16usize;
-    let mut bgra = vec![0u8; w * h * 4];
-    for y in 0..h {
-        for x in 0..w {
-            let i = (y * w + x) * 4;
-            let border = x <= 1 || x >= w - 2 || y <= 1 || y >= h - 2;
-            let inner_frame = (x == 4 || x == w - 5) && (y >= 4 && y <= h - 5)
-                || (y == 4 || y == h - 5) && (x >= 4 && x <= w - 5);
-            let center_dot = (x >= 7 && x <= 8) && (y >= 7 && y <= 8);
-            if center_dot {
-                bgra[i] = 0x24;
-                bgra[i + 1] = 0xBF;
-                bgra[i + 2] = 0xFB;
-                bgra[i + 3] = 255;
-            } else if inner_frame {
-                bgra[i] = 0xFF;
-                bgra[i + 1] = 0xFF;
-                bgra[i + 2] = 0xFF;
-                bgra[i + 3] = 255;
-            } else if border {
-                bgra[i] = 0xF8;
-                bgra[i + 1] = 0xBD;
-                bgra[i + 2] = 0x38;
-                bgra[i + 3] = 255;
-            } else {
-                bgra[i] = 0x3A;
-                bgra[i + 1] = 0x1E;
-                bgra[i + 2] = 0x15;
-                bgra[i + 3] = 255;
-            }
-        }
-    }
-    unsafe {
-        let color_bmp = CreateBitmap(w as i32, h as i32, 1, 32, Some(bgra.as_ptr() as *const _));
-        let mask_bits = vec![0u8; w * h / 8];
-        let mask_bmp = CreateBitmap(
-            w as i32,
-            h as i32,
-            1,
-            1,
-            Some(mask_bits.as_ptr() as *const _),
-        );
-        let info = ICONINFO {
-            fIcon: true.into(),
-            xHotspot: 0,
-            yHotspot: 0,
-            hbmMask: mask_bmp,
-            hbmColor: color_bmp,
-        };
-        let icon = CreateIconIndirect(&info).unwrap_or_default();
-        let _ = DeleteObject(color_bmp);
-        let _ = DeleteObject(mask_bmp);
-        icon
-    }
-}
-
-/// Icono incluido en el .exe (recurso 1); si falta, se usa el dibujado por codigo.
+/// Icono incluido en el .exe (recurso 1); si falta (sin `poner-icono.ps1`), el genérico de Windows.
 fn load_app_icon(hinst: HINSTANCE) -> HICON {
     unsafe {
         LoadImageW(
@@ -254,8 +86,15 @@ fn load_app_icon(hinst: HINSTANCE) -> HICON {
             LR_DEFAULTCOLOR,
         )
         .map(|h| HICON(h.0))
-        .unwrap_or_else(|_| create_tray_icon())
+        .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+        .unwrap_or_default()
     }
+}
+
+/// Texto de un búfer de Windows, hasta el primer cero.
+pub fn from_wide(buf: &[u16]) -> String {
+    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..len])
 }
 
 fn copy_wide(dst: &mut [u16], text: &str) {
@@ -267,23 +106,33 @@ fn copy_wide(dst: &mut [u16], text: &str) {
 }
 
 fn tray_tip() -> String {
-    format!("HDR Snip: {}", settings::hotkey().name())
+    let state = if hotkey::is_paused() {
+        tr(" (en pausa)", " (paused)")
+    } else {
+        ""
+    };
+    format!("HDR Snip: {}{state}", settings::hotkey().name())
 }
 
-fn main_hwnd() -> HWND {
+pub fn main_hwnd() -> HWND {
     HWND(MAIN_HWND.load(Ordering::Relaxed) as *mut _)
+}
+
+/// Datos comunes de todas las llamadas sobre el icono de la bandeja.
+fn tray_data(flags: NOTIFY_ICON_DATA_FLAGS) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: main_hwnd(),
+        uID: 1,
+        uFlags: flags,
+        ..Default::default()
+    }
 }
 
 fn notify(title: &str, text: &str, kind: NOTIFY_ICON_INFOTIP_FLAGS, file: Option<PathBuf>) {
     *LAST_SAVED.lock().unwrap() = file;
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: main_hwnd(),
-        uID: 1,
-        uFlags: NIF_INFO,
-        dwInfoFlags: kind,
-        ..Default::default()
-    };
+    let mut nid = tray_data(NIF_INFO);
+    nid.dwInfoFlags = kind;
     copy_wide(&mut nid.szInfoTitle, title);
     copy_wide(&mut nid.szInfo, text);
     unsafe {
@@ -353,18 +202,17 @@ fn notify_settings_failed() {
     );
 }
 
-pub fn hotkey_changed(saved: Result<(), String>) {
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: main_hwnd(),
-        uID: 1,
-        uFlags: NIF_TIP,
-        ..Default::default()
-    };
+fn update_tray_tip() {
+    let mut nid = tray_data(NIF_TIP);
     copy_wide(&mut nid.szTip, &tray_tip());
     unsafe {
         let _ = Shell_NotifyIconW(NIM_MODIFY, &nid);
     }
+}
+
+pub fn hotkey_changed(saved: Result<(), String>) {
+    hotkey::apply();
+    update_tray_tip();
     match saved {
         Ok(()) => notify_ready(tr("Tecla cambiada", "Key changed")),
         Err(_) => notify_settings_failed(),
@@ -439,104 +287,80 @@ fn toggle_shortcut(which: Shortcut) {
     }
 }
 
-fn add_tray_icon(hwnd: HWND, icon: HICON) {
-    let mut nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: 1,
-        uFlags: NIF_ICON | NIF_MESSAGE | NIF_TIP,
-        uCallbackMessage: WM_TRAY_ICON,
-        hIcon: icon,
-        ..Default::default()
-    };
+fn change_language(lang: Lang) {
+    if lang == settings::lang() {
+        return;
+    }
+    let saved = settings::set_lang(lang);
+    update_tray_tip();
+    match saved {
+        Ok(()) => notify_ready(tr("Idioma cambiado a español", "Language changed to English")),
+        Err(_) => notify_settings_failed(),
+    }
+}
+
+fn add_tray_icon() {
+    let mut nid = tray_data(NIF_ICON | NIF_MESSAGE | NIF_TIP);
+    nid.uCallbackMessage = WM_TRAY_ICON;
+    nid.hIcon = HICON(TRAY_ICON.load(Ordering::Relaxed) as *mut _);
     copy_wide(&mut nid.szTip, &tray_tip());
     unsafe {
         let _ = Shell_NotifyIconW(NIM_ADD, &nid);
     }
 }
 
-fn remove_tray_icon(hwnd: HWND) {
-    let nid = NOTIFYICONDATAW {
-        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-        hWnd: hwnd,
-        uID: 1,
-        ..Default::default()
-    };
-    unsafe {
-        let _ = Shell_NotifyIconW(NIM_DELETE, &nid);
-    }
-}
-
 fn show_tray_menu(hwnd: HWND) {
-    unsafe {
-        if let Ok(menu) = CreatePopupMenu() {
-            let (_, _, dev) = capture::target_monitor_under_cursor();
-            let info = capture::query_display_hdr_info(&dev);
-            let status_txt = if info.hdr_enabled {
-                format!(
-                    "HDR ON · {:.0} nits ({:.2}x → sRGB)\0",
-                    info.sdr_white_nits, info.sdr_white_mult
-                )
-            } else {
-                format!("{}\0", tr("Monitor SDR (captura estándar)", "SDR display (standard capture)"))
-            };
-            let status_w: Vec<u16> = status_txt.encode_utf16().collect();
-            let cap_w = HSTRING::from(format!(
-                "{} ({})",
-                tr("Capturar ahora", "Capture now"),
-                settings::hotkey().name()
-            ));
-            let pause_w = HSTRING::from(tr("Pausar tecla", "Pause hotkey"));
-            let exit_w = HSTRING::from(tr("Salir", "Exit"));
-            let key_w = HSTRING::from(tr("Cambiar tecla...", "Change key..."));
-            let open_w = HSTRING::from(tr("Abrir carpeta de capturas", "Open screenshots folder"));
-            let dir_w = HSTRING::from(tr("Cambiar carpeta...", "Change folder..."));
-            let auto_w = HSTRING::from(tr("Iniciar con Windows", "Start with Windows"));
-            let start_w = HSTRING::from(tr("Mostrar en el menú Inicio", "Show in Start menu"));
+    let Ok(menu) = (unsafe { CreatePopupMenu() }) else {
+        return;
+    };
+    let add = |flags, id: usize, text: &str| {
+        let _ = unsafe { AppendMenuW(menu, MF_STRING | flags, id, &HSTRING::from(text)) };
+    };
+    let separator = || {
+        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
+    };
+    let check = |on| if on { MF_CHECKED } else { MF_UNCHECKED };
 
-            let ver_w = HSTRING::from(format!("HDR Snip {}", diag::VERSION));
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, &ver_w);
-            let _ = AppendMenuW(menu, MF_STRING | MF_GRAYED, 0, PCWSTR(status_w.as_ptr()));
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_CAPTURE_NOW, PCWSTR(cap_w.as_ptr()));
-            let pause_flags = MF_STRING
-                | if PAUSED.load(Ordering::Relaxed) {
-                    MF_CHECKED
-                } else {
-                    MF_UNCHECKED
-                };
-            let _ = AppendMenuW(
-                menu,
-                pause_flags,
-                CMD_TOGGLE_PAUSE,
-                PCWSTR(pause_w.as_ptr()),
-            );
-            let _ = AppendMenuW(menu, MF_STRING, CMD_CHANGE_KEY, &key_w);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let _ = AppendMenuW(menu, MF_STRING, CMD_OPEN_FOLDER, &open_w);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_CHANGE_FOLDER, &dir_w);
-            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-            let check = |s: Shortcut| if s.exists() { MF_CHECKED } else { MF_UNCHECKED };
-            let auto_flags = MF_STRING | check(Shortcut::Autostart);
-            let _ = AppendMenuW(menu, auto_flags, CMD_AUTOSTART, &auto_w);
-            let start_flags = MF_STRING | check(Shortcut::StartMenu);
-            let _ = AppendMenuW(menu, start_flags, CMD_START_MENU, &start_w);
-            let _ = AppendMenuW(menu, MF_STRING, CMD_EXIT, PCWSTR(exit_w.as_ptr()));
-
-            let mut pt = POINT::default();
-            let _ = GetCursorPos(&mut pt);
-            let _ = SetForegroundWindow(hwnd);
-            let _ = TrackPopupMenu(
-                menu,
-                TPM_LEFTALIGN | TPM_BOTTOMALIGN,
-                pt.x,
-                pt.y,
-                0,
-                hwnd,
-                None,
-            );
-            let _ = DestroyMenu(menu);
+    add(MF_GRAYED, 0, &format!("HDR Snip {}", diag::VERSION));
+    let info = capture::hdr_info_under_cursor();
+    if info.hdr_enabled {
+        let (nits, mult) = (info.sdr_white_mult * 80.0, info.sdr_white_mult);
+        add(MF_GRAYED, 0, &format!("HDR ON · {nits:.0} nits ({mult:.2}x → sRGB)"));
+    } else {
+        add(MF_GRAYED, 0, tr("Monitor SDR (captura estándar)", "SDR display (standard capture)"));
+    }
+    separator();
+    let capture = tr("Capturar ahora", "Capture now");
+    add(MF_ENABLED, CMD_CAPTURE_NOW, &format!("{capture} ({})", settings::hotkey().name()));
+    add(check(hotkey::is_paused()), CMD_TOGGLE_PAUSE, tr("Pausar tecla", "Pause hotkey"));
+    add(MF_ENABLED, CMD_CHANGE_KEY, tr("Cambiar tecla...", "Change key..."));
+    separator();
+    add(MF_ENABLED, CMD_OPEN_FOLDER, tr("Abrir carpeta de capturas", "Open screenshots folder"));
+    add(MF_ENABLED, CMD_CHANGE_FOLDER, tr("Cambiar carpeta...", "Change folder..."));
+    separator();
+    let (autostart, start_menu) = (Shortcut::Autostart.exists(), Shortcut::StartMenu.exists());
+    add(check(autostart), CMD_AUTOSTART, tr("Iniciar con Windows", "Start with Windows"));
+    add(check(start_menu), CMD_START_MENU, tr("Mostrar en el menú Inicio", "Show in Start menu"));
+    if let Ok(sub) = unsafe { CreatePopupMenu() } {
+        for (lang, id, name) in
+            [(Lang::En, CMD_LANG_EN, w!("English")), (Lang::Es, CMD_LANG_ES, w!("Español"))]
+        {
+            let _ = unsafe { AppendMenuW(sub, MF_STRING | check(lang == settings::lang()), id, name) };
         }
+        // Con los dos nombres, para encontrarlo aunque no se entienda el idioma actual.
+        // `DestroyMenu` también destruye el submenú.
+        add(MF_POPUP, sub.0 as usize, tr("Idioma / Language", "Language / Idioma"));
+    }
+    separator();
+    add(MF_ENABLED, CMD_EXIT, tr("Salir", "Exit"));
+
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let flags = TPM_LEFTALIGN | TPM_BOTTOMALIGN;
+        let _ = TrackPopupMenu(menu, flags, pt.x, pt.y, 0, hwnd, None);
+        let _ = DestroyMenu(menu);
     }
 }
 
@@ -544,13 +368,19 @@ fn trigger_snip() {
     if OVERLAY_OPEN.swap(true, Ordering::SeqCst) {
         return;
     }
-    match capture::capture_active_monitor() {
+    match capture::capture_desktop() {
         Ok(screen) => {
             diag::log(&format!(
-                "captura abierta {}x{} hdr={} {:.0} ms",
-                screen.width, screen.height, screen.hdr_info.hdr_enabled, screen.capture_ms
+                "captura abierta {}x{} monitores={} hdr={} {:.0} ms",
+                screen.width,
+                screen.height,
+                screen.monitors.len(),
+                screen.monitors.iter().filter(|m| m.hdr_info.hdr_enabled).count(),
+                screen.capture_ms
             ));
+            hotkey::need_hook(hotkey::FOR_OVERLAY, true);
             overlay::show_overlay(screen, || {
+                hotkey::need_hook(hotkey::FOR_OVERLAY, false);
                 OVERLAY_OPEN.store(false, Ordering::SeqCst);
             });
         }
@@ -574,7 +404,7 @@ unsafe extern "system" fn main_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_TRIGGER_SNIP => {
+        WM_TRIGGER_SNIP | WM_HOTKEY => {
             trigger_snip();
             LRESULT(0)
         }
@@ -594,8 +424,8 @@ unsafe extern "system" fn main_wnd_proc(
             match cmd {
                 CMD_CAPTURE_NOW => trigger_snip(),
                 CMD_TOGGLE_PAUSE => {
-                    let prev = PAUSED.load(Ordering::Relaxed);
-                    PAUSED.store(!prev, Ordering::Relaxed);
+                    hotkey::toggle_pause();
+                    update_tray_tip();
                 }
                 CMD_CHANGE_KEY => {
                     picker::open(GetModuleHandleW(None).unwrap_or_default().into());
@@ -604,16 +434,17 @@ unsafe extern "system" fn main_wnd_proc(
                 CMD_CHANGE_FOLDER => change_captures_folder(hwnd),
                 CMD_AUTOSTART => toggle_shortcut(Shortcut::Autostart),
                 CMD_START_MENU => toggle_shortcut(Shortcut::StartMenu),
+                CMD_LANG_EN => change_language(Lang::En),
+                CMD_LANG_ES => change_language(Lang::Es),
                 CMD_EXIT => {
-                    remove_tray_icon(hwnd);
-                    PostQuitMessage(0);
+                    let _ = DestroyWindow(hwnd);
                 }
                 _ => {}
             }
             LRESULT(0)
         }
         WM_DESTROY => {
-            remove_tray_icon(hwnd);
+            let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(Default::default()));
             PostQuitMessage(0);
             LRESULT(0)
         }
@@ -623,7 +454,7 @@ unsafe extern "system" fn main_wnd_proc(
         }
         // El Explorador se reinicio: hay que volver a poner el icono.
         m if m != 0 && m == TASKBAR_CREATED.load(Ordering::Relaxed) => {
-            add_tray_icon(hwnd, HICON(TRAY_ICON.load(Ordering::Relaxed) as *mut _));
+            add_tray_icon();
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
@@ -636,56 +467,6 @@ fn main() {
         // COM queda iniciado toda la vida del proceso. Si se apagara tras cada captura, Windows
         // podría descargar las DLL cuyas fábricas guarda `windows-core` y la siguiente fallaría.
         let _ = RoInitialize(RO_INIT_SINGLETHREADED);
-    }
-
-    let args: Vec<String> = std::env::args().collect();
-    if args.len() >= 3 && args[1] == "--test-ui" {
-        let out_path = PathBuf::from(&args[2]);
-        match capture::capture_active_monitor() {
-            Ok(screen) => {
-                if let Err(e) = overlay::render_ui_preview_png(screen, &out_path) {
-                    eprintln!("PREVIEW_ERR: {e}");
-                    std::process::exit(2);
-                }
-                println!("OK_PREVIEW {}", out_path.display());
-                return;
-            }
-            Err(e) => {
-                eprintln!("CAPTURE_ERR: {e:?}");
-                std::process::exit(1);
-            }
-        }
-    }
-    if args.len() >= 3 && args[1] == "--test-capture" {
-        let out_path = PathBuf::from(&args[2]);
-        match capture::capture_active_monitor() {
-            Ok(screen) => {
-                let full = RECT {
-                    left: 0,
-                    top: 0,
-                    right: screen.width as i32,
-                    bottom: screen.height as i32,
-                };
-                if let Err(e) = clipboard::save_crop_png(&screen, full, &out_path) {
-                    eprintln!("SAVE_ERR: {e}");
-                    std::process::exit(2);
-                }
-                println!(
-                    "OK {}x{} hdr={} sdr_nits={:.0} mult={:.2}x ms={:.1}",
-                    screen.width,
-                    screen.height,
-                    screen.hdr_info.hdr_enabled,
-                    screen.hdr_info.sdr_white_nits,
-                    screen.hdr_info.sdr_white_mult,
-                    screen.capture_ms
-                );
-                return;
-            }
-            Err(e) => {
-                eprintln!("CAPTURE_ERR: {e:?}");
-                std::process::exit(1);
-            }
-        }
     }
 
     let first_run = settings::load();
@@ -731,25 +512,32 @@ fn main() {
     };
     MAIN_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
-    let icon = load_app_icon(hinst);
+    TRAY_ICON.store(load_app_icon(hinst).0 as isize, Ordering::SeqCst);
     diag::install_crash_handlers();
     diag::log(&format!("--- abierto, version {}", diag::VERSION));
-    TRAY_ICON.store(icon.0 as isize, Ordering::SeqCst);
     TASKBAR_CREATED.store(
         unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
         Ordering::SeqCst,
     );
-    add_tray_icon(hwnd, icon);
+    add_tray_icon();
+    if !cfg!(debug_assertions) {
+        settings::repair_shortcuts();
+    }
     if first_run {
-        if !cfg!(debug_assertions) && !Shortcut::StartMenu.exists() {
-            let _ = Shortcut::StartMenu.set(true);
-        }
-        notify_ready(tr("HDR Snip está listo", "HDR Snip is ready"));
+        let added = !cfg!(debug_assertions)
+            && !Shortcut::StartMenu.exists()
+            && Shortcut::StartMenu.set(true).is_ok();
+        notify_ready(if added {
+            tr(
+                "HDR Snip está listo y añadido al menú Inicio",
+                "HDR Snip is ready and added to the Start menu",
+            )
+        } else {
+            tr("HDR Snip está listo", "HDR Snip is ready")
+        });
     }
 
-    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(ll_keyboard_proc), hinst, 0) }
-        .expect("Failed to install keyboard hook");
-    HOOK_HANDLE.store(hook.0 as isize, Ordering::SeqCst);
+    hotkey::start(hwnd);
 
     unsafe {
         let mut msg = MSG::default();
@@ -757,8 +545,6 @@ fn main() {
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
-        let _ = UnhookWindowsHookEx(hook);
         diag::log("--- cerrado con normalidad");
-        let _ = DestroyIcon(icon);
     }
 }

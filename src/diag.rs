@@ -9,7 +9,7 @@ use windows::Win32::System::Diagnostics::Debug::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetLocalTime;
 
-pub const VERSION: &str = "0.3.0-es.5";
+pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 const MAX_LOG: u64 = 200 * 1024;
 
 pub fn log(msg: &str) {
