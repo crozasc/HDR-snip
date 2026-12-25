@@ -273,10 +273,10 @@ mod tests {
             ..Default::default()
         };
         let a = daily_path_in(&base, &st).expect("a");
-        assert_eq!(a, base.join("2026-01-05").join("Captura_2026-01-05_09-07-03.png"));
+        assert_eq!(a, base.join("2026-01-05").join("Screenshot_2026-01-05_09-07-03.png"));
         std::fs::write(&a, b"x").expect("write");
         let b = daily_path_in(&base, &st).expect("b");
-        assert_eq!(b, base.join("2026-01-05").join("Captura_2026-01-05_09-07-03_2.png"));
+        assert_eq!(b, base.join("2026-01-05").join("Screenshot_2026-01-05_09-07-03_2.png"));
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
 

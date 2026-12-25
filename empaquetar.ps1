@@ -17,7 +17,7 @@ $dir = Join-Path $out 'HDR-Snip'
 if (Test-Path $dir) { Remove-Item $dir -Recurse -Force }
 New-Item -ItemType Directory -Force $dir | Out-Null
 Copy-Item target\release\hdr-snip.exe $dir
-Copy-Item README.md (Join-Path $dir 'LEEME.md')
+Copy-Item README.md, README.es.md $dir
 Copy-Item LICENSE (Join-Path $dir 'LICENSE.txt')
 Compress-Archive $dir (Join-Path $out 'HDR-Snip.zip') -Force
 

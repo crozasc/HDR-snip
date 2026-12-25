@@ -14,7 +14,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
-use settings::{tr, Shortcut};
+use settings::{tr, Lang, Shortcut};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
     GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, FindWindowW, GetCursorPos, GetMessageW, GetSystemMetrics, LoadIconW,
     LoadImageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
     SetForegroundWindow, TrackPopupMenu, TranslateMessage, HICON, IDI_APPLICATION, IMAGE_ICON,
-    LR_DEFAULTCOLOR, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
+    LR_DEFAULTCOLOR, MF_CHECKED, MF_ENABLED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG,
     SM_CXSMICON, SM_CYSMICON, SW_SHOWNORMAL, TPM_BOTTOMALIGN, TPM_LEFTALIGN, WM_APP, WM_COMMAND,
     WM_DESTROY, WM_HOTKEY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
 };
@@ -64,6 +64,8 @@ const CMD_OPEN_FOLDER: usize = 1005;
 const CMD_CHANGE_FOLDER: usize = 1006;
 const CMD_AUTOSTART: usize = 1007;
 const CMD_START_MENU: usize = 1008;
+const CMD_LANG_EN: usize = 1009;
+const CMD_LANG_ES: usize = 1010;
 
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 static OVERLAY_OPEN: AtomicBool = AtomicBool::new(false);
@@ -285,6 +287,18 @@ fn toggle_shortcut(which: Shortcut) {
     }
 }
 
+fn change_language(lang: Lang) {
+    if lang == settings::lang() {
+        return;
+    }
+    let saved = settings::set_lang(lang);
+    update_tray_tip();
+    match saved {
+        Ok(()) => notify_ready(tr("Idioma cambiado a español", "Language changed to English")),
+        Err(_) => notify_settings_failed(),
+    }
+}
+
 fn add_tray_icon() {
     let mut nid = tray_data(NIF_ICON | NIF_MESSAGE | NIF_TIP);
     nid.uCallbackMessage = WM_TRAY_ICON;
@@ -327,6 +341,16 @@ fn show_tray_menu(hwnd: HWND) {
     let (autostart, start_menu) = (Shortcut::Autostart.exists(), Shortcut::StartMenu.exists());
     add(check(autostart), CMD_AUTOSTART, tr("Iniciar con Windows", "Start with Windows"));
     add(check(start_menu), CMD_START_MENU, tr("Mostrar en el menú Inicio", "Show in Start menu"));
+    if let Ok(sub) = unsafe { CreatePopupMenu() } {
+        for (lang, id, name) in
+            [(Lang::En, CMD_LANG_EN, w!("English")), (Lang::Es, CMD_LANG_ES, w!("Español"))]
+        {
+            let _ = unsafe { AppendMenuW(sub, MF_STRING | check(lang == settings::lang()), id, name) };
+        }
+        // Con los dos nombres, para encontrarlo aunque no se entienda el idioma actual.
+        // `DestroyMenu` también destruye el submenú.
+        add(MF_POPUP, sub.0 as usize, tr("Idioma / Language", "Language / Idioma"));
+    }
     separator();
     add(MF_ENABLED, CMD_EXIT, tr("Salir", "Exit"));
 
@@ -410,6 +434,8 @@ unsafe extern "system" fn main_wnd_proc(
                 CMD_CHANGE_FOLDER => change_captures_folder(hwnd),
                 CMD_AUTOSTART => toggle_shortcut(Shortcut::Autostart),
                 CMD_START_MENU => toggle_shortcut(Shortcut::StartMenu),
+                CMD_LANG_EN => change_language(Lang::En),
+                CMD_LANG_ES => change_language(Lang::Es),
                 CMD_EXIT => {
                     let _ = DestroyWindow(hwnd);
                 }

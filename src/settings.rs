@@ -27,16 +27,45 @@ pub const MOD_WIN: u8 = 8;
 
 const VK_SNAPSHOT: u16 = 0x2C;
 
-/// 0 = español, 1 = inglés.
-static LANG: AtomicU8 = AtomicU8::new(0);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+pub enum Lang {
+    En,
+    Es,
+}
+
+static LANG: AtomicU8 = AtomicU8::new(Lang::En as u8);
 static HOTKEY: AtomicU32 = AtomicU32::new(VK_SNAPSHOT as u32);
 static CONFIG: Mutex<Config> = Mutex::new(Config::new());
 
 pub fn tr(es: &'static str, en: &'static str) -> &'static str {
-    if LANG.load(Ordering::Relaxed) == 0 {
-        es
+    match lang() {
+        Lang::Es => es,
+        Lang::En => en,
+    }
+}
+
+pub fn lang() -> Lang {
+    if LANG.load(Ordering::Relaxed) == Lang::Es as u8 {
+        Lang::Es
     } else {
-        en
+        Lang::En
+    }
+}
+
+pub fn set_lang(lang: Lang) -> Result<(), String> {
+    LANG.store(lang as u8, Ordering::Relaxed);
+    CONFIG.lock().unwrap().lang = lang;
+    save()
+}
+
+/// Idioma de Windows, si es uno de los que tiene el programa; si no, inglés.
+fn system_lang() -> Lang {
+    // Los 10 bits bajos son el idioma principal; 0x0A es español.
+    if unsafe { GetUserDefaultUILanguage() } & 0x3FF == 0x0A {
+        Lang::Es
+    } else {
+        Lang::En
     }
 }
 
@@ -159,7 +188,7 @@ impl Hotkey {
 struct Config {
     hotkey: Hotkey,
     folder: Option<PathBuf>,
-    lang: Option<u8>,
+    lang: Lang,
 }
 
 impl Config {
@@ -167,7 +196,7 @@ impl Config {
         Config {
             hotkey: Hotkey::DEFAULT,
             folder: None,
-            lang: None,
+            lang: Lang::En,
         }
     }
 
@@ -196,9 +225,10 @@ impl Config {
                 "carpeta" if !v.is_empty() && !v.contains('\u{fffd}') => c.folder = Some(PathBuf::from(v)),
                 "idioma" => {
                     c.lang = match v {
-                        "es" => Some(0),
-                        "en" => Some(1),
-                        _ => None,
+                        "es" => Lang::Es,
+                        // Lo escribían las versiones que seguían el idioma de Windows.
+                        "auto" => system_lang(),
+                        _ => Lang::En,
                     }
                 }
                 _ => {}
@@ -209,8 +239,8 @@ impl Config {
 
     fn to_text(&self) -> String {
         format!(
-            "; HDR Snip. La tecla y la carpeta se cambian desde el icono de la bandeja.\r\n\
-             ; idioma / language: auto, es, en\r\n\
+            "; HDR Snip. Change these settings from the tray icon.\r\n\
+             ; tecla = key, carpeta = folder, idioma = language (en, es)\r\n\
              tecla={},{},{}\r\ncarpeta={}\r\nidioma={}\r\n",
             self.hotkey.vk,
             self.hotkey.mods,
@@ -220,9 +250,8 @@ impl Config {
                 .map(|p| p.to_string_lossy().into_owned())
                 .unwrap_or_default(),
             match self.lang {
-                Some(0) => "es",
-                Some(_) => "en",
-                None => "auto",
+                Lang::Es => "es",
+                Lang::En => "en",
             }
         )
     }
@@ -249,6 +278,11 @@ fn appdata_ini() -> Option<PathBuf> {
     )
 }
 
+/// El instalador deja un `.ini` solo con el idioma; el programa siempre escribe también la tecla.
+fn is_first_run(text: &str) -> bool {
+    !text.lines().any(|l| l.trim_start().starts_with("tecla"))
+}
+
 /// Carga los ajustes. Devuelve `true` si es la primera vez que se usa.
 pub fn load() -> bool {
     let text = [portable_ini(), appdata_ini()]
@@ -257,14 +291,10 @@ pub fn load() -> bool {
         .find_map(|p| std::fs::read(p).ok())
         // Guardado a mano en otra codificación no debe parecer que no hay ajustes.
         .map(|bytes| String::from_utf8_lossy(&bytes).into_owned());
-    let first_run = text.is_none();
-    let cfg = Config::parse(&text.unwrap_or_default());
-    let lang = cfg.lang.unwrap_or_else(|| {
-        // Los 10 bits bajos son el idioma principal; 0x0A es español.
-        let id = unsafe { GetUserDefaultUILanguage() };
-        (id & 0x3FF != 0x0A) as u8
-    });
-    LANG.store(lang, Ordering::Relaxed);
+    let text = text.unwrap_or_default();
+    let first_run = is_first_run(&text);
+    let cfg = Config::parse(&text);
+    LANG.store(cfg.lang as u8, Ordering::Relaxed);
     HOTKEY.store(cfg.hotkey.pack(), Ordering::Relaxed);
     *CONFIG.lock().unwrap() = cfg;
     if first_run {
@@ -421,7 +451,7 @@ mod tests {
         let c = Config {
             hotkey: hk(0x23, 0, true),
             folder: Some(PathBuf::from(r"D:\Mis fotos\ñandú=1")),
-            lang: Some(1),
+            lang: Lang::Es,
         };
         assert_eq!(Config::parse(&c.to_text()), c);
         assert_eq!(Config::parse(&Config::new().to_text()), Config::new());
@@ -429,6 +459,22 @@ mod tests {
         for bad in ["", "tecla=", "tecla=999,0,0", "tecla=65,0,0", "tecla=a,b", "xx", "carpeta=D:\\Im\u{fffd}genes"] {
             assert_eq!(Config::parse(bad), Config::new(), "{bad}");
         }
+    }
+
+    #[test]
+    fn language_defaults_to_english_and_the_installer_line_wins() {
+        assert_eq!(Config::parse("").lang, Lang::En);
+        assert_eq!(Config::parse("idioma=xx").lang, Lang::En);
+        assert_eq!(Config::parse("idioma=auto").lang, system_lang());
+        // Primera instalación: solo está el idioma.
+        let only_lang = "\r\nidioma=es\r\n";
+        assert_eq!(Config::parse(only_lang).lang, Lang::Es);
+        assert!(is_first_run("") && is_first_run(only_lang));
+        // Sobre unos ajustes que ya existían: se añade al final y no toca lo demás.
+        let old = Config { hotkey: hk(0x78, 0, false), ..Config::new() };
+        let text = old.to_text() + only_lang;
+        assert_eq!(Config::parse(&text), Config { lang: Lang::Es, ..old });
+        assert!(!is_first_run(&text));
     }
 
     #[test]
@@ -444,7 +490,7 @@ mod tests {
         assert!(hk(0x53, MOD_WIN | MOD_SHIFT, false).is_allowed());
         assert_eq!(hk(0x53, MOD_WIN | MOD_SHIFT, false).name(), "Shift + Win + S");
         assert_eq!(hk(0x7B, 0, false).name(), "F12");
-        assert_eq!(Hotkey::DEFAULT.name(), "Impr Pant");
+        assert_eq!(Hotkey::DEFAULT.name(), "Print Screen");
     }
 
     #[test]

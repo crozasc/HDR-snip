@@ -34,13 +34,16 @@ UninstallDisplayIcon={app}\hdr-snip.exe
 OutputDir=target\publicar
 OutputBaseFilename=HDR-Snip-Instalador
 SolidCompression=yes
-ShowLanguageDialog=no
+; Pregunta el idioma con el ingles elegido; al actualizar, con el de la instalacion anterior.
+ShowLanguageDialog=yes
+LanguageDetectionMethod=none
 ; El programa se cierra desde [Code].
 CloseApplications=no
 
 [Languages]
-Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
+; El primero es el predeterminado. Los nombres son los valores de "idioma" en hdr-snip.ini.
 Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "es"; MessagesFile: "compiler:Languages\Spanish.isl"
 
 [CustomMessages]
 es.Autostart=Iniciar con Windows
@@ -71,6 +74,7 @@ Type: dirifempty; Name: "{app}"
 [Code]
 var
   Upgrading: Boolean;
+  PreviousLanguage: String;
 
 function FirstInstall: Boolean;
 begin
@@ -78,9 +82,13 @@ begin
 end;
 
 function InitializeSetup: Boolean;
+var
+  Key: String;
 begin
-  Upgrading := RegKeyExists(HKCU,
-    'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#AppGuid}' + '}_is1');
+  Key := 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{' + '{#AppGuid}' + '}_is1';
+  Upgrading := RegKeyExists(HKCU, Key);
+  if not RegQueryStringValue(HKCU, Key, 'Inno Setup: Language', PreviousLanguage) then
+    PreviousLanguage := '';
   Result := True;
 end;
 
@@ -131,6 +139,23 @@ begin
   DeleteFile(Link);
 end;
 
+{ El programa usa el idioma del instalador. Al actualizar, solo si se eligio otro distinto:
+  si no, se respeta el del menu del programa. }
+procedure SaveLanguage;
+var
+  Ini: String;
+begin
+  if Upgrading and (ActiveLanguage = PreviousLanguage) then
+    Exit;
+  Ini := ExpandConstant('{app}\hdr-snip.ini');
+  { Una instalacion silenciosa no pregunta: conserva el idioma de la version portatil. }
+  if FirstInstall and WizardSilent and FileExists(Ini) then
+    Exit;
+  { Se anade al final, sin tocar el resto: el programa usa la ultima linea y luego lo reescribe. }
+  if not SaveStringToFile(Ini, #13#10 + 'idioma=' + ActiveLanguage + #13#10, True) then
+    Log('No se pudo guardar el idioma');
+end;
+
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   if CloseApp then
@@ -146,6 +171,8 @@ begin
     ReplacePortable(ExpandConstant('{userprograms}\{#AppName}.lnk'));
     ReplacePortable(ExpandConstant('{userstartup}\{#AppName}.lnk'));
   end;
+  if CurStep = ssPostInstall then
+    SaveLanguage;
 end;
 
 function InitializeUninstall: Boolean;

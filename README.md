@@ -1,91 +1,77 @@
-# HDR Snip en español
+# HDR Snip
 
-Capturas de pantalla con colores correctos en monitores HDR (y también en monitores normales).
-Versión modificada de [HDR Snip](https://github.com/Junior774/hdr-snip), de Junior774, con licencia MIT.
+**English** | [Español](README.es.md)
 
-*English below.*
+Screenshots with correct colours on HDR displays (standard displays work too).
+Modified version of [HDR Snip](https://github.com/Junior774/hdr-snip) by Junior774, MIT licensed.
 
-## Cómo empezar
+## Getting started
 
-1. Descarga `HDR-Snip-Instalador.exe` desde [Releases](https://github.com/crozasc/HDR-snip/releases/latest) y ábrelo. No pide permisos de administrador. Si ya usabas la versión portátil, conserva sus ajustes.
-2. Aparece un icono en la bandeja, junto al reloj.
-3. Pulsa **Impr Pant**, arrastra para recortar (o haz clic en una ventana) y pulsa **Enter** para copiar o **S** para guardar.
+1. Download `HDR-Snip-Instalador.exe` from [Releases](https://github.com/crozasc/HDR-snip/releases/latest) and open it. Choose your language (English or Spanish) and follow the steps. No administrator rights needed. If you were using the portable version, your settings are kept.
+2. An icon appears in the tray, next to the clock.
+3. Press **Print Screen**, drag to crop (or click a window), then press **Enter** to copy or **S** to save.
 
-Si prefieres no instalar nada, descarga `HDR-Snip.zip`, descomprímelo en un sitio donde vaya a quedarse y abre `hdr-snip.exe`.
+If you prefer not to install anything, download `HDR-Snip.zip`, unzip it somewhere permanent and open `hdr-snip.exe`.
 
-El programa no está firmado, así que Windows puede avisar la primera vez que lo abras.
+The program is not signed, so Windows may show a warning the first time you open it.
 
-## Teclas durante la captura
+## Keys while capturing
 
-| Tecla | Qué hace |
+| Key | What it does |
 |---|---|
-| Clic en una ventana | La selecciona. Con doble clic, la copia |
-| Enter, C o doble clic | Copia la selección |
-| S | Guarda como PNG y también copia |
-| Flechas | Mueven la selección 1 píxel; con Shift, 10 |
-| Ctrl + flechas | Cambian su tamaño |
-| F | Selecciona la pantalla donde está el cursor. Otra vez: todas las pantallas |
-| Esc o clic derecho | Cancela |
+| Click a window | Selects it. Double-click copies it |
+| Enter, C or double-click | Copies the selection |
+| S | Saves as PNG and also copies |
+| Arrow keys | Move the selection 1 pixel; with Shift, 10 |
+| Ctrl + arrow keys | Resize it |
+| F | Selects the screen under the cursor. Again: all screens |
+| Esc or right-click | Cancels |
 
-Si no has seleccionado nada, **Enter** copia y **S** guarda la pantalla donde está el cursor. Al arrastrar aparece una lupa para acertar con el borde.
+With nothing selected, **Enter** copies and **S** saves the screen under the cursor. While you drag, a magnifier helps you hit the exact edge.
 
-Los botones y la ayuda de la parte superior también se pueden pulsar con el ratón.
+You can also click the buttons and the hints at the top with the mouse.
 
-Con varios monitores se capturan todos a la vez: puedes recortar en cualquiera o arrastrar de uno a otro.
+With several monitors, all of them are captured at once: crop on any of them or drag from one to another.
 
-## Opciones
+## Options
 
-Haz clic derecho en el icono de la bandeja:
+Right-click the tray icon:
 
-- **Cambiar tecla:** acepta teclas como F9 o Fin, y combinaciones como Ctrl + Shift + S.
-- **Abrir carpeta de capturas** y **Cambiar carpeta:** al principio es `Imágenes\Screenshots`. Dentro se crea una carpeta por día.
-- **Iniciar con Windows** y **Mostrar en el menú Inicio:** si mueves el programa, se corrigen solos la próxima vez que lo abras.
-- **Anclarlo:** la primera vez que lo abres se añade al menú Inicio. Búscalo ahí, haz clic derecho y elige **Anclar a Inicio**.
-- **Pausar tecla:** la tecla vuelve a su función normal hasta que quites la pausa.
+- **Change key:** accepts keys such as F9 or End, and combinations such as Ctrl + Shift + S.
+- **Open screenshots folder** and **Change folder:** the default is `Pictures\Screenshots`. A folder is created inside for each day.
+- **Start with Windows** and **Show in Start menu:** if you move the program, these are fixed automatically the next time you open it.
+- **Pinning it:** the program is added to the Start menu the first time you open it. Find it there, right-click it and choose **Pin to Start**.
+- **Pause hotkey:** the key goes back to its normal function until you unpause it.
+- **Language / Idioma:** English or Spanish. The change is immediate. The program starts in English unless you choose Spanish in the installer.
 
-El idioma sigue al de Windows. Para fijarlo, cierra el programa y escribe `idioma=es` o `idioma=en` en `hdr-snip.ini`.
+## If something goes wrong
 
-## Si algo falla
+Next to the program there is a file called `hdr-snip.log` with the time of each capture and any errors, written in Spanish. It contains no images. The version is shown in the first line of the tray menu.
 
-Junto al programa hay un archivo `hdr-snip.log` con la hora de cada captura y los errores. No contiene imágenes. La versión aparece en la primera línea del menú de la bandeja.
+## Limitations
 
-## Límites
+- In HDR games and videos, anything brighter than normal white appears white.
+- If the active window was opened as administrator, Print Screen does not respond (or opens the Windows snipping tool). Use the tray icon or choose another key, such as F9.
+- It needs 64-bit Windows 10 (1903 or later) or 11.
 
-- En juegos y vídeos HDR, lo que brilla más que el blanco normal se ve blanco.
-- Si la ventana activa se abrió como administrador, Impr Pant no responde (o abre el recorte de Windows). Usa el icono de la bandeja o elige otra tecla, como F9.
-- Necesita Windows 10 (1903 o posterior) u 11, de 64 bits.
+## Uninstalling
 
-## Desinstalar
+Use **Settings > Apps** in Windows. Your screenshots are not deleted.
 
-Hazlo desde **Configuración > Aplicaciones** de Windows. Tus capturas no se borran.
+If you use the portable version, turn off **Start with Windows** and **Show in Start menu**, click **Exit** and delete the folder.
 
-Si usas la versión portátil, desactiva **Iniciar con Windows** y **Mostrar en el menú Inicio**, pulsa **Salir** y borra la carpeta.
+## Building
 
-## Compilar
-
-Necesitas [Rust](https://rustup.rs) en Windows y PowerShell 7:
+You need [Rust](https://rustup.rs) on Windows and PowerShell 7:
 
 ```powershell
 pwsh -ExecutionPolicy Bypass -File .\compilar.ps1
 ```
 
-Para ejecutar las pruebas: `cargo test`.
+To run the tests: `cargo test`.
 
-Para crear el instalador y el zip, instala Inno Setup (`winget install JRSoftware.InnoSetup`) y ejecuta `empaquetar.ps1` de la misma forma. Quedan en `target\publicar`.
+To create the installer and the zip, install Inno Setup (`winget install JRSoftware.InnoSetup`) and run `empaquetar.ps1` the same way. They are placed in `target\publicar`.
 
-## Licencia
+## License
 
-[MIT](LICENSE). El programa original y el método de conversión HDR son de [Junior774](https://github.com/Junior774/hdr-snip).
-
----
-
-# HDR Snip (English)
-
-Screenshots with correct colours on HDR displays (standard displays work too).
-Modified version of [HDR Snip](https://github.com/Junior774/hdr-snip) by Junior774, MIT licensed.
-
-1. Download `HDR-Snip-Instalador.exe` from [Releases](https://github.com/crozasc/HDR-snip/releases/latest) and open it (no administrator rights needed). An icon appears in the tray. To run it without installing, unzip `HDR-Snip.zip` somewhere permanent and open `hdr-snip.exe`.
-2. Press **Print Screen**, drag to crop (or click a window), then press **Enter** to copy or **S** to save. **F** selects the screen under the cursor (again: all screens), **Esc** cancels. The arrow keys move the selection (**Shift**: 10 pixels, **Ctrl**: resize). With nothing selected, **Enter** copies the whole screen. With several monitors you can drag across them.
-3. Right-click the tray icon to change the key or folder, to start with Windows, or to show it in the Start menu (it is added the first time you open it, so you can pin it).
-
-The program is not signed, so Windows may show a warning the first time. It needs 64-bit Windows 10 (1903 or later) or 11.
+[MIT](LICENSE). The original program and the HDR conversion method are by [Junior774](https://github.com/Junior774/hdr-snip).
