@@ -1,3 +1,5 @@
+use windows::Win32::Foundation::RECT;
+
 #[derive(Debug, Clone, Copy)]
 pub struct Rgba {
     pub r: u8,
@@ -20,11 +22,37 @@ pub struct Canvas<'a> {
     buf: &'a mut [u8],
     width: i32,
     height: i32,
+    /// Zona tocada desde que se creó, con los bordes derecho e inferior incluidos.
+    drawn: Option<[i32; 4]>,
 }
 
 impl<'a> Canvas<'a> {
     pub fn new(buf: &'a mut [u8], width: i32, height: i32) -> Self {
-        Self { buf, width, height }
+        Self {
+            buf,
+            width,
+            height,
+            drawn: None,
+        }
+    }
+
+    fn mark(&mut self, x0: i32, y0: i32, x1: i32, y1: i32) {
+        if x0 > x1 || y0 > y1 {
+            return;
+        }
+        let d = self.drawn.get_or_insert([x0, y0, x1, y1]);
+        *d = [d[0].min(x0), d[1].min(y0), d[2].max(x1), d[3].max(y1)];
+    }
+
+    /// Rectángulo que contiene todo lo dibujado.
+    pub fn drawn(&self) -> RECT {
+        let [x0, y0, x1, y1] = self.drawn.unwrap_or([0, 0, -1, -1]);
+        RECT {
+            left: x0,
+            top: y0,
+            right: x1 + 1,
+            bottom: y1 + 1,
+        }
     }
 
     #[inline(always)]
@@ -91,6 +119,7 @@ impl<'a> Canvas<'a> {
         let inv_blur = 1.0 / blur;
         let black = Rgba::rgb(0, 0, 0);
 
+        self.mark(x0, y0, x1, y1);
         for py in y0..=y1 {
             let fy = py as f32 + 0.5;
             for px in x0..=x1 {
@@ -122,6 +151,7 @@ impl<'a> Canvas<'a> {
         let x1 = ((x + w + 1.0).ceil() as i32).min(self.width - 1);
         let y1 = ((y + h + 1.0).ceil() as i32).min(self.height - 1);
 
+        self.mark(x0, y0, x1, y1);
         for py in y0..=y1 {
             let fy = py as f32 + 0.5;
             for px in x0..=x1 {
@@ -160,6 +190,7 @@ impl<'a> Canvas<'a> {
         let x1 = ((x + w + 1.0).ceil() as i32).min(self.width - 1);
         let y1 = ((y + h + 1.0).ceil() as i32).min(self.height - 1);
 
+        self.mark(x0, y0, x1, y1);
         for py in y0..=y1 {
             let fy = py as f32 + 0.5;
             for px in x0..=x1 {
@@ -179,6 +210,7 @@ impl<'a> Canvas<'a> {
         let x1 = ((cx + radius + 1.0).ceil() as i32).min(self.width - 1);
         let y1 = ((cy + radius + 1.0).ceil() as i32).min(self.height - 1);
 
+        self.mark(x0, y0, x1, y1);
         for py in y0..=y1 {
             let dy = py as f32 + 0.5 - cy;
             for px in x0..=x1 {
@@ -200,6 +232,7 @@ impl<'a> Canvas<'a> {
         let y0 = y.max(0);
         let x1 = (x + w - 1).min(self.width - 1);
         let y1 = (y + h - 1).min(self.height - 1);
+        self.mark(x0, y0, x1, y1);
         for py in y0..=y1 {
             for px in x0..=x1 {
                 self.blend_px(px, py, col, 1.0);
@@ -224,6 +257,7 @@ impl<'a> Canvas<'a> {
         let vy = y1 - y0;
         let len_sq = vx * vx + vy * vy;
 
+        self.mark(bx0, by0, bx1, by1);
         for py in by0..=by1 {
             let fy = py as f32 + 0.5;
             for px in bx0..=bx1 {

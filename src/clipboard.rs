@@ -335,7 +335,7 @@ mod tests {
         assert!(res.is_err());
     }
 
-    use crate::capture::{CapturedScreen, DisplayHdrInfo};
+    use crate::capture::tests::{fake_desktop, rect};
     use crate::dib::Dib;
 
     #[test]
@@ -365,19 +365,8 @@ mod tests {
         assert_eq!(&decoded[..3], &[255, 128, 64]);
 
         // Also validate zero-copy CF_DIB packing + GlobalFree Drop guard
-        let screen = CapturedScreen {
-            width: 4,
-            height: 4,
-            monitor_rect: RECT {
-                left: 0,
-                top: 0,
-                right: 4,
-                bottom: 4,
-            },
-            bgra: dib,
-            hdr_info: DisplayHdrInfo::default(),
-            capture_ms: 0.0,
-        };
+        let mut screen = fake_desktop(&[(rect(0, 0, 4, 4), 1.0)], false);
+        screen.bgra = dib;
         let crop_rect = RECT {
             left: 1,
             top: 1,

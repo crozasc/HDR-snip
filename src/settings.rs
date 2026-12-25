@@ -464,7 +464,12 @@ mod tests {
     fn altgr_check_only_concerns_ctrl_alt() {
         assert!(!hk(0x32, MOD_CTRL, false).types_with_altgr());
         assert!(!hk(0x74, MOD_CTRL | MOD_ALT, false).types_with_altgr(), "Ctrl+Alt+F5");
-        println!("Ctrl+Alt+2 escribe: {}", hk(0x32, MOD_CTRL | MOD_ALT, false).types_with_altgr());
+        // Depende de la distribución: en España sale la E (€) y el 2 (@); en Latinoamérica, la Q (@).
+        let typing: String = (0x30..=0x5A)
+            .filter(|&vk| hk(vk, MOD_CTRL | MOD_ALT, false).types_with_altgr())
+            .map(|vk| char::from(vk as u8))
+            .collect();
+        println!("Con AltGr escriben: {typing}");
     }
 
     #[test]

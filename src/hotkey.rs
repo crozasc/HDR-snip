@@ -230,3 +230,107 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
     }
     CallNextHookEx(HHOOK::default(), code, wparam, lparam)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, PM_REMOVE, WM_HOTKEY, WS_POPUP,
+    };
+
+    fn send(vk: u16, up: bool) {
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        Default::default()
+                    },
+                    ..Default::default()
+                },
+            },
+        };
+        unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) };
+    }
+
+    /// Avisos recibidos (por registro, por hook) durante un momento.
+    fn received() -> (u32, u32) {
+        let (mut by_register, mut by_hook) = (0, 0);
+        let end = Instant::now() + Duration::from_millis(300);
+        let mut msg = MSG::default();
+        while Instant::now() < end {
+            while unsafe { PeekMessageW(&mut msg, HWND::default(), 0, 0, PM_REMOVE) }.as_bool() {
+                match msg.message {
+                    WM_HOTKEY => by_register += 1,
+                    crate::WM_TRIGGER_SNIP => by_hook += 1,
+                    _ => {
+                        unsafe { DispatchMessageW(&msg) };
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        (by_register, by_hook)
+    }
+
+    /// Mantiene pulsada Ctrl + F22 (con repetición) y la suelta.
+    fn press() -> (u32, u32) {
+        received();
+        for (vk, up) in [(0x11, false), (0x85, false), (0x85, false), (0x85, true), (0x11, true)] {
+            send(vk, up);
+        }
+        received()
+    }
+
+    #[test]
+    #[ignore = "envía pulsaciones reales: cargo test -- --ignored"]
+    fn key_arrives_by_register_or_by_hook() {
+        let window = || unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("prueba"),
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                HWND::default(),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let (main, other) = (window(), window());
+        let hk = Hotkey {
+            vk: 0x85,
+            mods: settings::MOD_CTRL,
+            ext: false,
+        };
+        settings::set_hotkey(hk).unwrap();
+        start(main);
+        assert_eq!(press(), (1, 0), "registrada");
+        toggle_pause();
+        assert_eq!(press(), (0, 0), "en pausa");
+        assert!(register(other, hk), "la pausa la deja libre");
+        toggle_pause();
+        assert_eq!(press(), (0, 1), "ocupada por otro programa: hook");
+        unsafe {
+            UnregisterHotKey(other, HOTKEY_ID).unwrap();
+            apply();
+            assert_eq!(press(), (1, 0), "registrada otra vez");
+            let print_screen = Hotkey::unpack(0x2C);
+            println!("Impr Pant se puede registrar: {}", register(other, print_screen));
+            let _ = UnregisterHotKey(other, HOTKEY_ID);
+            let _ = UnregisterHotKey(main, HOTKEY_ID);
+            let _ = DestroyWindow(other);
+            let _ = DestroyWindow(main);
+        }
+    }
+}

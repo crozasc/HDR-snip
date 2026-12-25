@@ -17,7 +17,7 @@ use std::sync::Mutex;
 use settings::{tr, Shortcut};
 use windows::core::{w, HSTRING, PCWSTR};
 use windows::Win32::Foundation::{
-    GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    GetLastError, ERROR_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{CreateBitmap, DeleteObject};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -369,8 +369,7 @@ fn remove_tray_icon(hwnd: HWND) {
 fn show_tray_menu(hwnd: HWND) {
     unsafe {
         if let Ok(menu) = CreatePopupMenu() {
-            let (_, _, dev) = capture::target_monitor_under_cursor();
-            let info = capture::query_display_hdr_info(&dev);
+            let info = capture::hdr_info_under_cursor();
             let status_txt = if info.hdr_enabled {
                 format!(
                     "HDR ON · {:.0} nits ({:.2}x → sRGB)\0",
@@ -444,11 +443,15 @@ fn trigger_snip() {
     if OVERLAY_OPEN.swap(true, Ordering::SeqCst) {
         return;
     }
-    match capture::capture_active_monitor() {
+    match capture::capture_desktop() {
         Ok(screen) => {
             diag::log(&format!(
-                "captura abierta {}x{} hdr={} {:.0} ms",
-                screen.width, screen.height, screen.hdr_info.hdr_enabled, screen.capture_ms
+                "captura abierta {}x{} monitores={} hdr={} {:.0} ms",
+                screen.width,
+                screen.height,
+                screen.monitors.len(),
+                screen.monitors.iter().filter(|m| m.hdr_info.hdr_enabled).count(),
+                screen.capture_ms
             ));
             hotkey::need_hook(hotkey::FOR_OVERLAY, true);
             overlay::show_overlay(screen, || {
@@ -543,7 +546,7 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--test-ui" {
         let out_path = PathBuf::from(&args[2]);
-        match capture::capture_active_monitor() {
+        match capture::capture_desktop() {
             Ok(screen) => {
                 if let Err(e) = overlay::render_ui_preview_png(screen, &out_path) {
                     eprintln!("PREVIEW_ERR: {e}");
@@ -560,27 +563,24 @@ fn main() {
     }
     if args.len() >= 3 && args[1] == "--test-capture" {
         let out_path = PathBuf::from(&args[2]);
-        match capture::capture_active_monitor() {
+        match capture::capture_desktop() {
             Ok(screen) => {
-                let full = RECT {
-                    left: 0,
-                    top: 0,
-                    right: screen.width as i32,
-                    bottom: screen.height as i32,
-                };
+                let full = screen.full_rect();
                 if let Err(e) = clipboard::save_crop_png(&screen, full, &out_path) {
                     eprintln!("SAVE_ERR: {e}");
                     std::process::exit(2);
                 }
-                println!(
-                    "OK {}x{} hdr={} sdr_nits={:.0} mult={:.2}x ms={:.1}",
-                    screen.width,
-                    screen.height,
-                    screen.hdr_info.hdr_enabled,
-                    screen.hdr_info.sdr_white_nits,
-                    screen.hdr_info.sdr_white_mult,
-                    screen.capture_ms
-                );
+                println!("OK {}x{} ms={:.1}", screen.width, screen.height, screen.capture_ms);
+                for m in &screen.monitors {
+                    println!(
+                        "  {:?} escala={} hdr={} sdr_nits={:.0} mult={:.2}x",
+                        m.rect,
+                        m.scale,
+                        m.hdr_info.hdr_enabled,
+                        m.hdr_info.sdr_white_nits,
+                        m.hdr_info.sdr_white_mult
+                    );
+                }
                 return;
             }
             Err(e) => {

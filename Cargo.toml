@@ -46,6 +46,10 @@ features = [
     "Graphics_DirectX_Direct3D11",
 ]
 
+# Las pruebas dibujan mucho: optimizadas tardan bastante menos.
+[profile.test]
+opt-level = 1
+
 [profile.release]
 opt-level = 3
 lto = true
